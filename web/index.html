@@ -241,9 +241,27 @@ function enterFullscreen() {
     }
   } catch (e) {}
 }
+// The page owns full screen: SDL leaves it when the game makes its window (SDL_ShowWindow -> ApplyWindowFlags ->
+// SDL_SetWindowFullscreen(false) -> emscripten_exit_fullscreen, the window not being a full-screen one), which a phone
+// whose game starts after the first tap (waitForPlayArea) saw as full screen, then portrait, then a second tap
+// (2026-11-28). Only the page's own exit (the "Full screen" box) goes through; the others are dropped.
+let pageLeavesFullscreen = false;
+for (const name of ['exitFullscreen', 'webkitExitFullscreen']) {
+  const original = document[name];
+  if (typeof original !== 'function') continue;
+  document[name] = function () {
+    if (!pageLeavesFullscreen) {
+      addLog('page: a full-screen exit from the game ignored (the page owns full screen)');
+      return Promise.resolve();
+    }
+    return original.call(document);
+  };
+}
 function leaveFullscreen() {
   const exit = document.exitFullscreen || document.webkitExitFullscreen;
-  if (exit && isFullscreen()) exit.call(document);
+  if (!exit || !isFullscreen()) return;
+  pageLeavesFullscreen = true;
+  try { exit.call(document); } finally { pageLeavesFullscreen = false; }
 }
 for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
   // (Capturing, and before SDL's own listener: SDL would take the page's full screen for the window's and give
@@ -369,11 +387,17 @@ function screenAspect() {
   return a > 0 && b > 0 ? Math.max(a, b) / Math.min(a, b) : 16 / 9;
 }
 const screenIsWide = screenAspect() > (16 / 9) * 1.01;
-// The game's frame buffer width for 720 rows: the screen's shape, a multiple of 4 (so every size of the list below,
+// The game's frame buffer width for 720 rows: the play area's shape, a multiple of 4 (so every size of the list below,
 // rows x 1/2, 3/4, 5/4, ..., is a whole number of pixels with exactly that shape: SetPixelSize accepts it live).
-const gameWidth = !resolutionFromAddress && wideWanted && screenIsWide
-    ? 4 * Math.round(720 * Math.min(screenAspect(), WIDE_MAX) / 4) : 1280;
-const wideScreen = gameWidth !== 1280;
+// At first the screen's shape; on a touch screen the game waits for the first tap and takes the shape of the page in
+// full screen instead (waitForPlayArea, below): a phone keeps its camera cutout out of the page (the user's 3200x1440
+// phone gave the page about 3062x1440: the screen's 20:9 picture then had bars above and below, 2026-11-28).
+const wideAllowed = !resolutionFromAddress && wideWanted && screenIsWide;
+function gameWidthFor(aspect) {
+  return wideAllowed && aspect > (16 / 9) * 1.01 ? 4 * Math.round(720 * Math.min(aspect, WIDE_MAX) / 4) : 1280;
+}
+let gameWidth = gameWidthFor(screenAspect());
+let wideScreen = gameWidth !== 1280;
 // [{w, h, note}], smallest first: the two lower tiers and the PS3's 720 rows always, the presets that fit the screen,
 // the screen's own. 16:9: the presets; wide: the same rows at the game's shape.
 function resolutionChoices() {
@@ -399,10 +423,9 @@ function resolutionChoices() {
 function storedResolution() { try { return parseResolution(localStorage.getItem('dotdResolution')); } catch (e) { return null; } }
 let resolution = [gameWidth, 720];  // the chosen one: passed to the game at its start, then switched in it
 let resolutionLive = false;    // the game's window exists: a choice goes to the game at once
-if (resolutionFromAddress) {
-  resolution = parseResolution(pageParams.get('resolution')) || resolution;
-} else {
-  // The stored choice by its rows (a 16:9 choice becomes the wide size of as many rows, and back).
+// The stored choice by its rows (a 16:9 choice becomes the wide size of as many rows, and back).
+function pickStoredResolution() {
+  resolution = [gameWidth, 720];
   const stored = storedResolution();
   if (stored && screenPixels()[1] <= 0) {
     if (!wideScreen) resolution = stored;  // (no screen size yet: a page loaded without a view; nothing to bring it down to)
@@ -410,6 +433,42 @@ if (resolutionFromAddress) {
     const fits = resolutionChoices().filter((c) => c.h <= stored[1]);
     if (fits.length) resolution = [fits[fits.length - 1].w, fits[fits.length - 1].h];
   }
+}
+if (resolutionFromAddress) {
+  resolution = parseResolution(pageParams.get('resolution')) || resolution;
+} else {
+  pickStoredResolution();
+}
+// The touch screen's wait (see gameWidth above): the first tap asks for full screen (and landscape); once the page's
+// size has been still for 0.4 s in landscape (in full screen when that is wanted; 3 s at most), its shape is the game's.
+let firstTapDone;
+const firstTap = new Promise((resolve) => { firstTapDone = resolve; });
+if (touchMode) for (const type of ['pointerup', 'touchend']) window.addEventListener(type, () => firstTapDone(), true);
+async function waitForPlayArea() {
+  if (!touchMode || !wideAllowed) return;
+  setStatus('Tap the screen to start');
+  await firstTap;
+  setStatus('Starting…');
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const begin = performance.now();
+  let last = '', since = begin;
+  while (performance.now() - begin < 3000) {
+    await pause(100);
+    const now = innerWidth + 'x' + innerHeight + (isFullscreen() ? ' full' : '');
+    if (now !== last) {
+      last = now;
+      since = performance.now();
+    } else if (performance.now() - since >= 400 && innerWidth > innerHeight && (isFullscreen() || !wantFullscreen)) {
+      break;
+    }
+  }
+  if (innerWidth > innerHeight) {
+    gameWidth = gameWidthFor(innerWidth / innerHeight);
+    wideScreen = gameWidth !== 1280;
+    pickStoredResolution();
+    showResolution();
+  }
+  setStatus('');
 }
 const resSelect = document.getElementById('resSelect');
 const resPrev = document.getElementById('resPrev'), resNext = document.getElementById('resNext');
@@ -465,7 +524,7 @@ showResolution();
 {
   const wideToggle = document.getElementById('wideToggle');
   const showWide = () => {
-    document.getElementById('wideLabel').textContent = wideToggle.checked !== wideScreen ? 'Wide screen (after a reload)' : 'Wide screen';
+    document.getElementById('wideLabel').textContent = wideToggle.checked !== wideWanted ? 'Wide screen (after a reload)' : 'Wide screen';
   };
   if (screenIsWide && !resolutionFromAddress) document.getElementById('widePick').style.display = '';
   wideToggle.checked = wideWanted;
@@ -1150,11 +1209,12 @@ var Module = {
       addLog('page: no persistent home folder: ' + e);
     }
   }],
-  onRuntimeInitialized: () => {
+  onRuntimeInitialized: async () => {
     setStatus('');
+    await waitForPlayArea();  // (a touch screen with wide screen: the page's shape in full screen, after the first tap)
     const args = gameArgs.slice();  // (the address's own ?resolution is in gameArgs already)
     if (!resolutionFromAddress && (resolution[0] !== 1280 || resolution[1] !== 720)) args.push('--resolution', resolution.join('x'));
-    if (wideScreen) addLog('page: wide screen, the game\'s frame buffer ' + gameWidth + 'x720');
+    if (wideScreen) addLog('page: wide screen, the game\'s frame buffer ' + gameWidth + 'x720 (page ' + innerWidth + 'x' + innerHeight + ')');
     try {
       Module.callMain(args);
     } catch (e) {

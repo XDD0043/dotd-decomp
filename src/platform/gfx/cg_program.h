@@ -29,7 +29,18 @@ struct Program {
     // The web build only (background builds, below): the program is still being built; glProgram is 0 until it
     // is ready, and what would be drawn with it is not drawn meanwhile.
     bool building = false;
+    // DOTD_DISCARD_SPLIT (glsl_mobile.h, AlphaTestFreeProgram): the pixel GLSL without the alpha-test tail (empty: none)
+    // and the twin program built from it (state 0 not started, 1 being built, 2 ready, 3 failed).
+    std::string pixelWithoutTail;
+    mutable uint32_t tailFreeProgram = 0;
+    mutable int tailFreeState = 0;
 };
+
+// DOTD_DISCARD_SPLIT=1 (glsl_mobile.h): the variant's GL program without the alpha-test tail, for a draw whose alpha test
+// cannot discard or change the alpha (the RenderWare function outside 1..7). 0 when the switch is off, the variant has
+// no tail, or the twin is not built yet (the web: built beside the game from its first ask): the caller then draws
+// with glProgram, which gives the same pixels. The twin's uniforms are its own (glUniform* state is per program).
+uint32_t AlphaTestFreeProgram(const Program* program);
 
 // The executable the Cg sources are read from: `usrdir`/EBOOT.elf (decrypted, e.g. by RPCS3) when there is one, else
 // the disc's own `usrdir`/EBOOT.BIN (decrypted in memory, platform/self_decrypt.h).

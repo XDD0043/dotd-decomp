@@ -149,11 +149,26 @@ styles and the "pad" script):
   on the whole capture G replay (85,080 frames hashed per 80x80 tile): 786 frames have a tile that differs, and the six
   of them captured as pictures differ in at most 11 pixels by 1/255 (rounding from the reordered maths); all 399
   variants built, none kept an array.
+- **Rewrites for other phone GPUs (2026-11-28, all off by default, URL parameters; not measured on a phone yet):**
+  an audit of the translated GLSL for constructs simpler compilers (ARM Mali first) handle badly
+  (`work/scratch-mobile-shaders/report.md`) gave three equivalent rewrites (`platform/gfx/glsl_mobile.h`):
+  `?DOTD_DISCARD_SPLIT=1` draws every mesh whose alpha test cannot change anything (95 % of LVL010's mesh draws: the
+  opaque queues' function 8) with a twin program without the alpha-test tail, so those pixel shaders have no
+  `discard` (Mali then keeps Forward Pixel Kill and early depth updates, which the far-to-near opaque order needs);
+  `?DOTD_TRIM_VARYINGS=1` passes the texture coordinates as a vec2 instead of a vec4 whose `.zw` are always 0;
+  `?DOTD_UNROLL_SKIN=1` unrolls the skinning loop. On the capture G replay: the trim and the unroll bit-identical on
+  all 85,080 frames, the split 18 pixels by 1/255 in 3 frames.
 - **Wide screen (2026-11-28, the menu's "Wide screen" box; on by default on a touch screen):** a screen wider than
   16:9 (the user's phone: 3200x1440, 20:9) gets a picture of its shape instead of bars at the sides. The page starts
   the game with `--resolution` at 720 rows and the screen's shape (the width a multiple of 4, at most 12:5: 20:9 ->
   1600x720), and the resolution list then holds sizes of that shape (800x360, 1200x540, 1600x720, ..., 3200x1440), which
-  still switch live. That is the original engine on a wider frame buffer (`device.h` ScreenSizeFor): the camera widens
+  still switch live. On a touch screen the shape is the page's own in full screen, not the screen's: the game waits for
+  the first tap ("Tap the screen to start"), which asks for full screen and landscape, and starts once the page's size
+  has been still for 0.4 s (3 s at most). A phone keeps its camera cutout out of the page: on the user's 3200x1440
+  phone the screen's 20:9 picture had bars above and below, the page being about 3062x1440 (checked in the pane with
+  a 708x333 view: 1532x720, filling it). A game that starts in full screen made SDL leave it (SDL_ShowWindow applies
+  the window's flags: SDL_SetWindowFullscreen(false) -> emscripten_exit_fullscreen), so the phone fell back to
+  portrait and needed a second tap; the page owns full screen and drops every exit but its own "Full screen" box's. That is the original engine on a wider frame buffer (`device.h` ScreenSizeFor): the camera widens
   the view and culls for it, the HUD keeps its height and stays in the corners, videos keep 16:9 with bars. The shape
   is fixed at the start, so the box takes effect after a reload. Not the PS3's exact frames: glows in view draw from
   the shared random numbers. The capture G replay at 1600x720 (newgame_test, `DOTD_RESOLUTION`, the recording's

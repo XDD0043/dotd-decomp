@@ -56,6 +56,7 @@
 #include "platform/config.h"
 #include "platform/gfx/cg_program.h"
 #include "platform/gfx/device.h"
+#include "platform/gfx/glsl_mobile.h"
 #include "platform/gfx/mesh.h"
 #include "platform/gfx/raster.h"
 #include "platform/heap_fill.h"
@@ -112,11 +113,12 @@ std::unordered_map<uint32_t, ProgramUniforms> g_programUniforms;  // by GL progr
 uint32_t g_lastUniformsProgram = 0;                                // perf: the last lookup
 ProgramUniforms* g_lastUniforms = nullptr;
 
-ProgramUniforms& UniformsOf(const dotd::gfx::cg::Program* program) {
-    if (g_lastUniforms != nullptr && g_lastUniformsProgram == program->glProgram) return *g_lastUniforms;
-    auto found = g_programUniforms.find(program->glProgram);
+// `glProgram`: the GL program drawn with, the variant's or its twin without the alpha-test tail (cg::AlphaTestFreeProgram).
+ProgramUniforms& UniformsOf(const dotd::gfx::cg::Program* program, uint32_t glProgram) {
+    if (g_lastUniforms != nullptr && g_lastUniformsProgram == glProgram) return *g_lastUniforms;
+    auto found = g_programUniforms.find(glProgram);
     if (found != g_programUniforms.end()) {
-        g_lastUniformsProgram = program->glProgram;
+        g_lastUniformsProgram = glProgram;
         g_lastUniforms = &found->second;
         return found->second;
     }
@@ -128,7 +130,7 @@ ProgramUniforms& UniformsOf(const dotd::gfx::cg::Program* program) {
     auto collect = [&](const dotd::gfx::cg::Translation& stage) {
         for (const dotd::gfx::cg::UniformInfo& info : stage.uniforms) {
             BoundUniform bound;
-            bound.location = dotd::gfx::UniformLocation(program->glProgram, info.name.c_str());
+            bound.location = dotd::gfx::UniformLocation(glProgram, info.name.c_str());
             if (bound.location < 0) continue;  // optimised out of the linked program
             bound.type = dotd::gfx::UniformTypeOf(info.glslType.c_str());
             bound.count = info.arraySize > 0 ? info.arraySize : 1;
@@ -147,8 +149,8 @@ ProgramUniforms& UniformsOf(const dotd::gfx::cg::Program* program) {
     };
     collect(program->vertex);
     collect(program->pixel);
-    ProgramUniforms& stored = g_programUniforms.emplace(program->glProgram, std::move(entry)).first->second;
-    g_lastUniformsProgram = program->glProgram;
+    ProgramUniforms& stored = g_programUniforms.emplace(glProgram, std::move(entry)).first->second;
+    g_lastUniformsProgram = glProgram;
     g_lastUniforms = &stored;
     return stored;
 }
@@ -172,8 +174,8 @@ void SelectProgram() {
 // The fill of every uniform of the bound program from the pass state (BindPSGLShaderProgramWithParameters 0xf5128:
 // the world matrix, FillShaderUniformFromPassState per record, the boolean constants, the upload). An upload whose
 // value the program already holds is skipped (BoundUniform).
-void FillUniforms(const dotd::gfx::cg::Program* program, ShaderPassState* pass) {
-    ProgramUniforms& uniforms = UniformsOf(program);
+void FillUniforms(const dotd::gfx::cg::Program* program, ShaderPassState* pass, uint32_t glProgram) {
+    ProgramUniforms& uniforms = UniformsOf(program, glProgram);
     ShaderMatrixCache_SetWorld(pass->GetWorldMatrix());  // PrepareVertexProgramWorldMatrix 0xff118
     // The largest record is the bone palette (210 registers); the others hold at most 72 (the point lights' arrays).
     static float buffer[kSkinBoneMatrixFloats];
@@ -200,6 +202,7 @@ void FillUniforms(const dotd::gfx::cg::Program* program, ShaderPassState* pass) 
         u.known = true;
     }
 }
+void FillUniforms(const dotd::gfx::cg::Program* program, ShaderPassState* pass) { FillUniforms(program, pass, program->glProgram); }
 void FillUniforms(const dotd::gfx::cg::Program* program) { FillUniforms(program, g_pass); }
 
 // 0x000ffd58 ShaderManagerPSGL_BindImmediate2DShaders_maybe (the Im2D pipeline's shader bind callback): the pass state
@@ -345,7 +348,7 @@ void ShaderManagerPSGL_PrewarmLevelPrograms(int32_t level) {
     }
     if (level != 0) cg::FinishPrebuild();
     // Each program's uniform bindings too (UniformsOf: the locations, one driver round trip per uniform).
-    cg::PrewarmVariantGroup(level, [](const cg::Program* program) { UniformsOf(program); });
+    cg::PrewarmVariantGroup(level, [](const cg::Program* program) { UniformsOf(program, program->glProgram); });
 }
 
 // PLATFORM (perf): see CShaderManagerPSGL.h. The file's layout is the original's reader's
@@ -441,9 +444,31 @@ void DrawPSGLMeshPasses(RpDeviceMesh* mesh, uint32_t geometryFlags) {
         }
         const dotd::gfx::cg::Program* program = g_program;
         if (!later && program != nullptr && program->glProgram != 0) {
+            // dotd perf (DOTD_DISCARD_SPLIT, platform/gfx/glsl_mobile.h): a draw whose alpha test cannot change anything
+            // (the function outside 1..7; the opaque queues' 8) draws with the variant's twin without the alpha-test tail
+            // (no discard in the shader), when it is built: the same pixels. The render states are read first (the
+            // texture binds below do not change them).
+            int alphaFunc = 8;
+            float alphaRef = 0.0f;
+            const dotd::gfx::DrawState state = RwDevice_CurrentMeshState(&alphaFunc, &alphaRef);
+            uint32_t glProgram = program->glProgram;
+            if (dotd::gfx::cg::DiscardSplitEnabled()) {
+                if (alphaFunc < 1 || alphaFunc > 7) {
+                    if (const uint32_t twin = dotd::gfx::cg::AlphaTestFreeProgram(program)) glProgram = twin;
+                }
+                static uint64_t draws = 0, twins = 0, tested = 0;  // (statistics, logged every 100000 mesh draws)
+                ++draws;
+                twins += glProgram != program->glProgram;
+                tested += alphaFunc >= 1 && alphaFunc <= 7;
+                if (draws % 100000 == 0) {
+                    DOTD_LOG("cg: discard split: %llu of %llu mesh draws without the alpha-test tail (%llu with an alpha test)",
+                             static_cast<unsigned long long>(twins), static_cast<unsigned long long>(draws),
+                             static_cast<unsigned long long>(tested));
+                }
+            }
             dotd::gfx::BindTarget();
-            dotd::gfx::UseProgram(program->glProgram);
-            FillUniforms(program);
+            dotd::gfx::UseProgram(glProgram);
+            FillUniforms(program, g_pass, glProgram);
             // The diffuse texture (unit 0), then the material's extra textures (vt+0xd0).
             if (material->texture != nullptr && material->texture->raster != nullptr) {
                 dotd::gfx::BindTextureUnit(0, RwDevice_GetRasterTexture(material->texture->raster),
@@ -452,11 +477,8 @@ void DrawPSGLMeshPasses(RpDeviceMesh* mesh, uint32_t geometryFlags) {
                 dotd::gfx::BindTextureUnit(0, 0, dotd::gfx::DrawState());
             }
             g_pass->BindMaterialTextures();
-            int alphaFunc = 8;
-            float alphaRef = 0.0f;
-            const dotd::gfx::DrawState state = RwDevice_CurrentMeshState(&alphaFunc, &alphaRef);
             dotd::gfx::ApplyState(state);
-            dotd::gfx::SetAlphaTest(program->glProgram, alphaFunc, alphaRef);
+            dotd::gfx::SetAlphaTest(glProgram, alphaFunc, alphaRef);
             const RpNativeMesh& m = mesh->record;
             dotd::gfx::DrawMesh(mesh->gfxMesh, m.primType, m.indexed != 0, m.firstIndex, m.lastIndex,
                                 m.indexed != 0 ? m.numIndices : m.numVertices, m.firstIndex, kDefaults);

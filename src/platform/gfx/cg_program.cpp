@@ -19,6 +19,7 @@
 #include "platform/gfx/cg_preproc.h"
 #include "platform/gfx/device.h"
 #include "platform/gfx/gl.h"
+#include "platform/gfx/glsl_mobile.h"
 #include "platform/gfx/glsl_scalarize.h"
 #include "platform/gfx/mesh.h"
 #include "platform/gfx/perf.h"
@@ -128,7 +129,10 @@ std::string PixelAtHalfPrecision(const std::string& glsl, const std::vector<Unif
 // After both stages of a variant are translated.
 void ApplyPrecision(Program* program) {
     if (ScalarizeEnabled()) Scalarize(&program->vertex.glsl, &program->pixel.glsl);  // (glsl_scalarize.h)
+    if (UnrollSkinEnabled()) program->vertex.glsl = UnrollSkinLoop(program->vertex.glsl);  // (glsl_mobile.h)
+    if (TrimVaryingsEnabled()) TrimVaryings(&program->vertex.glsl, &program->pixel.glsl);  // (glsl_mobile.h)
     if (HalfPrecision()) program->pixel.glsl = PixelAtHalfPrecision(program->pixel.glsl, program->vertex.uniforms);
+    if (DiscardSplitEnabled()) program->pixelWithoutTail = WithoutAlphaTestTail(program->pixel.glsl);  // (glsl_mobile.h)
 }
 
 Sources g_sources;
@@ -202,11 +206,12 @@ uint32_t g_generation = 0;  // DestroyPrograms calls (ProgramsGeneration)
 
 std::string DescribeProgram(uint32_t glProgram) {
     for (const auto& [key, program] : g_programs) {
-        if (program->glProgram != glProgram) continue;
+        const bool twin = program->tailFreeState == 2 && program->tailFreeProgram == glProgram;  // (DOTD_DISCARD_SPLIT)
+        if (program->glProgram != glProgram && !twin) continue;
         size_t lines = 0;
         for (char c : program->pixel.glsl) lines += c == '\n';
         return "ps" + std::to_string(program->pixelShaderId) + " vs" + std::to_string(program->vertexShaderId) + " fslines " +
-               std::to_string(lines) + " | " + key;
+               std::to_string(lines) + (twin ? " no-alpha-test" : "") + " | " + key;
     }
     return std::string();
 }
@@ -709,6 +714,97 @@ void PollPrebuild() {
 
 }  // namespace
 
+// ---- the variants' twins without the alpha-test tail (cg_program.h, DOTD_DISCARD_SPLIT) -----------------------------
+namespace {
+std::map<std::pair<uint32_t, uint32_t>, GLuint> g_tailFreeLinking;  // (vertex id, pixel id) -> twin being linked (the web)
+
+bool FinishTailFree(const Program& program, GLuint link, uint32_t vsId, ShaderObject& ps) {
+    CheckShader(ps, false);
+    GLint ok = 0;
+    if (ps.gl != 0) gl::glGetProgramiv(link, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = "";
+        if (ps.gl != 0) gl::glGetProgramInfoLog(link, sizeof log, nullptr, log);
+        DOTD_LOG("cg: the variant's program without the alpha-test tail failed (%s): %s", ps.gl == 0 ? ps.error.c_str() : "link", log);
+        gl::glDeleteProgram(link);
+        return false;
+    }
+    SetSamplerUnits(link, program);
+    g_linked[std::make_pair(vsId, ps.id)] = link;
+    ++g_stats.linkedPrograms;
+    return true;
+}
+}  // namespace
+
+uint32_t AlphaTestFreeProgram(const Program* program) {
+    if (program == nullptr || program->glProgram == 0 || program->pixelWithoutTail.empty() || !IsReady()) return 0;
+    if (program->tailFreeState == 2) return program->tailFreeProgram;
+    if (program->tailFreeState == 3) return 0;
+    // The pixel shader object of the tail-free text (shared by every variant with that text), linked with the variant's
+    // vertex shader object.
+    ShaderObject* vs = nullptr;
+    for (auto& entry : g_vertexShaders) {
+        if (entry.second.id == program->vertexShaderId) vs = &entry.second;
+    }
+    if (vs == nullptr || vs->gl == 0) {
+        program->tailFreeState = 3;
+        return 0;
+    }
+#ifdef __EMSCRIPTEN__
+    const bool background = BackgroundBuilds();
+#else
+    const bool background = false;
+#endif
+    ShaderObject& ps = background ? CompileNoWait(g_pixelShaders, program->pixelWithoutTail, false)
+                                  : Compile(g_pixelShaders, program->pixelWithoutTail, false);
+    const std::pair<uint32_t, uint32_t> pair(vs->id, ps.id);
+    const auto linked = g_linked.find(pair);
+    if (linked != g_linked.end()) {
+        program->tailFreeProgram = linked->second;
+        program->tailFreeState = 2;
+        return linked->second;
+    }
+    GLuint link = 0;
+    auto linking = g_tailFreeLinking.find(pair);
+    if (linking == g_tailFreeLinking.end()) {
+        if (ps.gl == 0 && !ps.unchecked) {
+            DOTD_LOG("cg: the variant's program without the alpha-test tail failed: %s", ps.error.c_str());
+            program->tailFreeState = 3;
+            return 0;
+        }
+        link = gl::glCreateProgram();
+        gl::glAttachShader(link, vs->gl);
+        gl::glAttachShader(link, ps.gl);
+        gl::glLinkProgram(link);
+        if (!background) {
+            if (!FinishTailFree(*program, link, vs->id, ps)) {
+                program->tailFreeState = 3;
+                return 0;
+            }
+            program->tailFreeProgram = link;
+            program->tailFreeState = 2;
+            return link;
+        }
+        linking = g_tailFreeLinking.emplace(pair, link).first;
+    }
+    // (the web: asked again at the variant's later draws, drawn with the tail meanwhile)
+    link = linking->second;
+    GLint complete = 0;
+    gl::glGetProgramiv(link, kCompletionStatus, &complete);
+    if (!complete) {
+        program->tailFreeState = 1;
+        return 0;
+    }
+    g_tailFreeLinking.erase(linking);
+    if (!FinishTailFree(*program, link, vs->id, ps)) {
+        program->tailFreeState = 3;
+        return 0;
+    }
+    program->tailFreeProgram = link;
+    program->tailFreeState = 2;
+    return link;
+}
+
 void PollBuilds() {
 #ifndef __EMSCRIPTEN__
     PollPrebuild();
@@ -868,6 +964,8 @@ void DestroyPrograms() {
     std::set<GLuint> programs;  // (a program can be in more than one table)
     for (auto& entry : g_linking) programs.insert(entry.second);
     for (auto& entry : g_linked) programs.insert(entry.second);
+    for (auto& entry : g_tailFreeLinking) programs.insert(entry.second);
+    g_tailFreeLinking.clear();
     g_builds.clear();
     g_linking.clear();
     g_failedLinks.clear();
