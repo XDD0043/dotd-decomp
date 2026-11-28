@@ -149,6 +149,16 @@ styles and the "pad" script):
   on the whole capture G replay (85,080 frames hashed per 80x80 tile): 786 frames have a tile that differs, and the six
   of them captured as pictures differ in at most 11 pixels by 1/255 (rounding from the reordered maths); all 399
   variants built, none kept an array.
+- **Wide screen (2026-11-28, the menu's "Wide screen" box; on by default on a touch screen):** a screen wider than
+  16:9 (the user's phone: 3200x1440, 20:9) gets a picture of its shape instead of bars at the sides. The page starts
+  the game with `--resolution` at 720 rows and the screen's shape (the width a multiple of 4, at most 12:5: 20:9 ->
+  1600x720), and the resolution list then holds sizes of that shape (800x360, 1200x540, 1600x720, ..., 3200x1440), which
+  still switch live. That is the original engine on a wider frame buffer (`device.h` ScreenSizeFor): the camera widens
+  the view and culls for it, the HUD keeps its height and stays in the corners, videos keep 16:9 with bars. The shape
+  is fixed at the start, so the box takes effect after a reload. Not the PS3's exact frames: glows in view draw from
+  the shared random numbers. The capture G replay at 1600x720 (newgame_test, `DOTD_RESOLUTION`, the recording's
+  random numbers fed) gives the same check results as at 1280x720, and its pictures at the fight, the catacombs and
+  the arena show nothing missing at the edges. `?resolution=WxH` in the address still overrides it.
 - **Still open for phones:** the page asks for 1 GB of wasm memory at the start; the video decoding speed (above).
 
 ### Trying it on a phone without a host

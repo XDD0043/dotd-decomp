@@ -173,6 +173,7 @@
     <label class="check"><input id="fullscreenToggle" type="checkbox"> Full screen</label>
     <label class="check"><input id="fpsToggle" type="checkbox"> 60 fps cap</label>
     <label class="check"><input id="vsyncToggle" type="checkbox" checked> Vsync</label>
+    <label class="check" id="widePick" style="display: none"><input id="wideToggle" type="checkbox"> <span id="wideLabel">Wide screen</span></label>
     <div class="pick" id="resPick"><span>Resolution</span>
       <select id="resSelect" aria-label="Resolution"></select>
       <span id="resStep"><button type="button" id="resPrev" aria-label="Lower resolution">&#9664;</button><span id="resValue"></span><button type="button" id="resNext" aria-label="Higher resolution">&#9654;</button></span>
@@ -312,7 +313,8 @@ for (const [key, value] of pageParams) {
 if (!pageParams.has('fps') && storedFps() !== '60') gameArgs.push('--fps', '0');  // no cap unless it was ticked
 
 // ---- the resolution --------------------------------------------------------------------------------------------
-// The game's pixels and the canvas's (the game's --resolution), from a list of 16:9 sizes. At 16:9 the game keeps
+// The game's pixels and the canvas's (the game's --resolution), from a list of 16:9 sizes (or of the wide screen's
+// shape, below). At 16:9 the game keeps
 // its own 1280x720 frame buffer and only the pixel count changes, so a choice is switched while the game runs
 // (dotd_web_set_resolution) and play stays the original's. The list stops at the screen's pixels (its size times
 // the device pixel ratio without the page zoom, screenPixels), and the largest 16:9 picture the screen holds is
@@ -350,29 +352,62 @@ function screenPixels() {  // [long side, short side] in device pixels
   const a = Math.round(screen.width * ratio), b = Math.round(screen.height * ratio);
   return [Math.max(a, b), Math.min(a, b)];
 }
-// [{w, h, note}], smallest first: the two lower tiers and the 1280x720 of the PS3 always, the presets that fit the
-// screen, the screen's own.
+// ---- wide screen ---------------------------------------------------------------------------------------------------
+// A screen wider than 16:9 (a phone: 20:9 and the like) is filled by a wider picture instead of bars at its sides:
+// the game starts with a frame buffer of 720 rows and the screen's shape (--resolution; device.h ScreenSizeFor), which
+// is what the original engine does on such a frame buffer: its camera shows more at the sides (Hor+, culled for that
+// view), the Flash screens keep their height and anchor left / centre / right, videos keep theirs with bars. The
+// frame buffer's shape is fixed at the start, so the box takes effect at the next start (a reload); the pixel count
+// still switches live (the list below then holds sizes of that shape). On by default on a touch screen; up to 12:5
+// (wider screens get 12:5 with bars). Not the PS3's exact frames: the glows in view draw from the shared random
+// numbers (CGlowNodeFx), so a wider view draws others than the 16:9 recording.
+const WIDE_MAX = 12 / 5;
+function storedWide() { try { return localStorage.getItem('dotdWide'); } catch (e) { return null; } }
+const wideWanted = storedWide() !== null ? storedWide() === '1' : touchMode;
+function screenAspect() {
+  const a = screen.width, b = screen.height;
+  return a > 0 && b > 0 ? Math.max(a, b) / Math.min(a, b) : 16 / 9;
+}
+const screenIsWide = screenAspect() > (16 / 9) * 1.01;
+// The game's frame buffer width for 720 rows: the screen's shape, a multiple of 4 (so every size of the list below,
+// rows x 1/2, 3/4, 5/4, ..., is a whole number of pixels with exactly that shape: SetPixelSize accepts it live).
+const gameWidth = !resolutionFromAddress && wideWanted && screenIsWide
+    ? 4 * Math.round(720 * Math.min(screenAspect(), WIDE_MAX) / 4) : 1280;
+const wideScreen = gameWidth !== 1280;
+// [{w, h, note}], smallest first: the two lower tiers and the PS3's 720 rows always, the presets that fit the screen,
+// the screen's own. 16:9: the presets; wide: the same rows at the game's shape.
 function resolutionChoices() {
   const [long, short] = screenPixels();
-  const list = RESOLUTIONS.filter(([w, h]) => w <= 1280 || (w <= long && h <= short))
-    .map(([w, h]) => ({w, h, note: w === 1280 && h === 720 ? 'PS3' : ''}));
-  const w = Math.min(long, Math.round(short * 16 / 9)), h = Math.round(w * 9 / 16);  // the largest 16:9 on the screen
+  const sizes = RESOLUTIONS.map(([w, h]) => [wideScreen ? gameWidth * h / 720 : w, h]);
+  const list = sizes.filter(([w, h]) => h <= 720 || (w <= long && h <= short))
+    .map(([w, h]) => ({w, h, note: h === 720 ? (wideScreen ? 'PS3 rows' : 'PS3') : ''}));
+  // The largest of the game's shape on the screen.
+  let w, h;
+  if (wideScreen) {
+    h = Math.min(short, Math.floor(long * 720 / gameWidth));
+    w = Math.round(gameWidth * h / 720);
+    if (Math.round(720 * w / h) !== gameWidth) w = h = 0;  // (rounding: the game would not take it live)
+  } else {
+    w = Math.min(long, Math.round(short * 16 / 9));
+    h = Math.round(w * 9 / 16);
+  }
   const same = list.find((c) => c.w === w && c.h === h);
   if (same) same.note = same.note ? same.note + ', screen' : 'screen';
-  else if (w > 1280) list.push({w, h, note: 'screen'});
+  else if (h > 720) list.push({w, h, note: 'screen'});
   return list.sort((a, b) => a.w - b.w || a.h - b.h);
 }
 function storedResolution() { try { return parseResolution(localStorage.getItem('dotdResolution')); } catch (e) { return null; } }
-let resolution = [1280, 720];  // the chosen one: passed to the game at its start, then switched in it
+let resolution = [gameWidth, 720];  // the chosen one: passed to the game at its start, then switched in it
 let resolutionLive = false;    // the game's window exists: a choice goes to the game at once
 if (resolutionFromAddress) {
   resolution = parseResolution(pageParams.get('resolution')) || resolution;
 } else {
+  // The stored choice by its rows (a 16:9 choice becomes the wide size of as many rows, and back).
   const stored = storedResolution();
   if (stored && screenPixels()[1] <= 0) {
-    resolution = stored;  // (no screen size yet: a page loaded without a view; nothing to bring it down to)
+    if (!wideScreen) resolution = stored;  // (no screen size yet: a page loaded without a view; nothing to bring it down to)
   } else if (stored) {
-    const fits = resolutionChoices().filter((c) => c.w <= stored[0] && c.h <= stored[1]);
+    const fits = resolutionChoices().filter((c) => c.h <= stored[1]);
     if (fits.length) resolution = [fits[fits.length - 1].w, fits[fits.length - 1].h];
   }
 }
@@ -425,6 +460,21 @@ const stepResolution = (by) => {
 resPrev.onclick = () => stepResolution(-1);
 resNext.onclick = () => stepResolution(1);
 showResolution();
+// The wide screen box (above): only on a screen wider than 16:9, and not with ?resolution in the address. It is kept
+// for the next visit and takes effect at the next start; until then its label says so.
+{
+  const wideToggle = document.getElementById('wideToggle');
+  const showWide = () => {
+    document.getElementById('wideLabel').textContent = wideToggle.checked !== wideScreen ? 'Wide screen (after a reload)' : 'Wide screen';
+  };
+  if (screenIsWide && !resolutionFromAddress) document.getElementById('widePick').style.display = '';
+  wideToggle.checked = wideWanted;
+  showWide();
+  wideToggle.onchange = () => {
+    try { localStorage.setItem('dotdWide', wideToggle.checked ? '1' : '0'); } catch (e) {}
+    showWide();
+  };
+}
 // The canvas on the page. Fitted to the screen (body.fit) the style sheet sizes it. Otherwise it is as wide as the
 // chosen pixels are on the screen (resolution / device pixel ratio) while the page has room for it and the bar under
 // it, and never narrower than the 1280 page pixels it had before there was a choice (or the page's width).
@@ -1104,6 +1154,7 @@ var Module = {
     setStatus('');
     const args = gameArgs.slice();  // (the address's own ?resolution is in gameArgs already)
     if (!resolutionFromAddress && (resolution[0] !== 1280 || resolution[1] !== 720)) args.push('--resolution', resolution.join('x'));
+    if (wideScreen) addLog('page: wide screen, the game\'s frame buffer ' + gameWidth + 'x720');
     try {
       Module.callMain(args);
     } catch (e) {
