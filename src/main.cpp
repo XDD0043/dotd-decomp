@@ -10,6 +10,7 @@
 //                                 game's timings stay those of 60 fps; dotd.ini: fps = N
 //   dotd --headless               no window (boot logic only)
 //   dotd --no-shader-list         no shader variant list (platform/gfx/cg_program.h): every program built at its first draw
+//   dotd --shader-prebuild 0      no prebuild: the programs are built on the loading screens (the list) or at first draw
 //   dotd --test-pattern           the C1.0 window/input test pattern instead of the game
 //   dotd --selftest-fs            read GAME.KP3 and list USRDIR through the cellFs shim, then exit
 //   dotd --check-game             check the configured USRDIR (game files, the shader sources from EBOOT.elf or the
@@ -228,6 +229,9 @@ int main(int argc, char** argv) {
         // The shader variant list (platform/gfx/cg_program.h): the programs a level used before are built while it
         // loads. --no-shader-list or DOTD_SHADER_LIST=off: every program at its first draw, as without the list.
         if (!noShaderList) dotd::gfx::cg::EnableVariantList(nullptr);
+        // With shader_prebuild (the default) all of the game's programs are built from the start, beside the front end
+        // (cg_program.h).
+        dotd::gfx::cg::EnablePrebuild(cfg.shaderPrebuild);
     }
     std::atexit(OnProcessExit);
     dotd::platform::SetFrameLimit(frameLimit);

@@ -25,12 +25,9 @@
   #info { display: flex; flex-direction: column; align-items: center; }
   #bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
   button { background: #1c1c26; color: inherit; border: 1px solid #34344a; border-radius: 4px; padding: 3px 10px; cursor: pointer; font: inherit; }
-  /* (What is on or off is a check box: full screen, the 60 fps cap, vsync, the log. A button is something done once.) */
+  /* (What is on or off is a check box: full screen, the 60 fps cap, vsync. A button is something done once.) */
   .check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; -webkit-user-select: none; user-select: none; }
   .check input { margin: 0; width: 15px; height: 15px; accent-color: #e6b422; cursor: pointer; }
-  #log { display: none; width: min(1280px, 96vw); height: 220px; overflow: auto; margin: 6px 0 0; padding: 6px 8px;
-         box-sizing: border-box; background: #111118; border: 1px solid #262636; font: 11px/1.35 ui-monospace, Consolas, monospace;
-         white-space: pre-wrap; }
   #download { display: none; width: min(1280px, 96vw); margin: 2px 0 6px; }
   #downloadTrack { height: 4px; background: #1c1c26; border-radius: 2px; overflow: hidden; }
   #downloadBar { height: 100%; width: 0; background: #e6b422; }
@@ -67,15 +64,20 @@
   body.fit #download { width: min(70vw, 480px); margin: 2px 0 0; }
   body.fit #keys { display: none; }
   body.fit #bar { display: none; }
-  body.fit.menu #bar { display: flex; flex-direction: column; align-items: stretch; gap: 8px; position: absolute; left: 50%;
-                       top: 50%; transform: translate(-50%, -50%); z-index: 6; padding: 14px; background: rgba(17, 17, 24, 0.94);
-                       border: 1px solid #34344a; border-radius: 8px; }
-  body.fit.menu #menuClose { display: block; }
+  /* (Two columns, and a scroll bar if the screen is still too low: a landscape phone is about 400 CSS pixels high,
+     and one column of every option ran off its top and bottom, 2026-11-28.) */
+  body.fit.menu #bar { display: grid; grid-template-columns: repeat(2, minmax(0, max-content)); align-items: center;
+                       gap: 6px 18px; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6;
+                       padding: 12px 14px; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px);
+                       max-height: calc(100dvh - 24px); box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain;
+                       background: rgba(17, 17, 24, 0.94); border: 1px solid #34344a; border-radius: 8px; }
+  body.fit.menu #bar > button { justify-self: stretch; }
+  body.fit.menu #resPick { grid-column: 1 / -1; }
+  body.fit.menu #menuClose { display: block; grid-column: 1 / -1; }
   body.fit #bar button { padding: 9px 18px; font-size: 15px; }
   body.fit .check { gap: 12px; padding: 7px 6px; font-size: 16px; }
   body.fit .check input { width: 24px; height: 24px; }
   body.fit .pick { justify-content: space-between; gap: 12px; padding: 2px 6px; font-size: 16px; }
-  body.fit #log { position: absolute; left: 4vw; top: 8vh; width: 92vw; height: 70vh; margin: 0; z-index: 5; opacity: 0.92; }
 
   /* ---- the pad on a touch screen (body.touch) ---------------------------------------------------------------
      --u: one hundredth of the screen's short side (at most 6 px, so a tablet's pad stays hand-sized). */
@@ -175,21 +177,20 @@
       <select id="resSelect" aria-label="Resolution"></select>
       <span id="resStep"><button type="button" id="resPrev" aria-label="Lower resolution">&#9664;</button><span id="resValue"></span><button type="button" id="resNext" aria-label="Higher resolution">&#9654;</button></span>
     </div>
-    <label class="check"><input id="logToggle" type="checkbox"> Show log</label>
     <button id="gpuTest" type="button" style="display: none">GPU test (stand still ~2.5 min)</button>
-    <button id="fixTest" type="button" style="display: none">Fix test (stand still ~35 s)</button>
+    <button id="fixTest" type="button" style="display: none">Cause test (stand still ~45 s)</button>
     <button id="clearData" type="button" style="display: none">Delete downloaded data</button>
     <button id="menuClose" type="button">Close</button>
   </div>
   <div id="keys">Enter START · X cross · C circle · Z square · V triangle · WASD move · arrows d-pad · Q/E L1/R1 · R/T L2/R2 · Space select · F2 60 fps cap (a gamepad works too)</div>
-  <pre id="log"></pre>
 </div>
 <script>
 'use strict';
 const statusEl = document.getElementById('status');
-const logEl = document.getElementById('log');
+// The game's log: kept for ?diag's reports and in the browser's console (the page has no log panel any more: the user
+// found it useless, 2026-11-28).
 const logLines = [];
-let logDirty = false, logCount = 0;  // (logCount: every line so far, for ?diag)
+let logCount = 0;  // (every line so far, for ?diag)
 const pageParams = new URLSearchParams(location.search);
 // A phone or tablet: the main pointer is a finger. ?touch=1 / ?touch=0 says so by hand.
 const touchMode = pageParams.has('touch') ? pageParams.get('touch') !== '0'
@@ -219,19 +220,7 @@ function addLog(text) {
   logLines.push(text);
   ++logCount;
   if (logLines.length > 2000) logLines.splice(0, logLines.length - 2000);
-  logDirty = true;
 }
-setInterval(() => {  // the log panel is refreshed a few times a second, not once per line
-  if (!logDirty || logEl.style.display !== 'block') return;
-  logDirty = false;
-  const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;
-  logEl.textContent = logLines.join('\n');
-  if (atEnd) logEl.scrollTop = logEl.scrollHeight;
-}, 250);
-document.getElementById('logToggle').onchange = (e) => {
-  logEl.style.display = e.target.checked ? 'block' : 'none';
-  logDirty = true;
-};
 
 // ---- full screen ---------------------------------------------------------------------------------------------
 // The whole page goes full screen (the picture is then fitted to the screen, body.fit); a phone also turns to
@@ -536,7 +525,19 @@ if (touchMode) {
   }
   makeStick(document.getElementById('zoneL'), document.getElementById('stickL'), 13, false, (x, y) => { pad.lx = toByte(x); pad.ly = toByte(y); });
   makeStick(document.getElementById('zoneR'), document.getElementById('stickR'), 16, true, (x, y) => { pad.rx = toByte(x); pad.ry = toByte(y); });
-  document.getElementById('menuButton').addEventListener('pointerup', () => document.body.classList.toggle('menu'));
+  // The menu opens when the finger lifts; the browser's click follows, on whatever is under the finger by then: the
+  // open menu. When the menu was taller than the screen its first rows lay under this button, so opening it ticked
+  // "60 fps cap" or unticked "Full screen" (a phone, 2026-11-28). Clicks in the menu right after it opened are dropped.
+  let menuOpenedAt = 0;
+  document.getElementById('menuButton').addEventListener('pointerup', () => {
+    if (document.body.classList.toggle('menu')) menuOpenedAt = performance.now();
+  });
+  document.getElementById('bar').addEventListener('click', (e) => {
+    if (performance.now() - menuOpenedAt < 500) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
   // Full screen is the default here (wantFullscreen): a tap that finds the page out of it asks for it.
   const askFullscreen = (e) => {
     if (e.type === 'pointerup' && e.pointerType !== 'touch') return;
@@ -878,8 +879,11 @@ function startDiagnostics() {
       fitCanvas();
     }
   };
-  // The fix test (`fixes`): only the opaque queues' draw experiments (gpuprof.h OpaqueMode), each twice, with stage 5
-  // off as the best case to compare with.
+  // The cause test (`fixes`; it was the fix test of near-to-far / pre-pass draws, both no gain): which part of the
+  // opaque queues' cost the GPU pays (gpuprof.h OpaqueMode bits 2-4, device.h SetDrawExperiment): no pixels (a 1x1
+  // scissor), no shading (a depth test that never passes; load with &DOTD_ALPHATEST=0 so no shader has a discard and
+  // the GPU can reject early), 1x1 textures, half the pixels, each twice, with stage 5 off as the best case. Geometry /
+  // binning bound: "no pixels" saves little; shading bound: "no shading" saves nearly all; texture bound: "1x1 textures".
   const runGpuTest = async (fixes) => {
     if (testing || !Module._dotd_web_gpu_test || !Module._dotd_web_gpu_test2 || !Module._dotd_web_gpu_opaque) return;
     testing = true;
@@ -889,7 +893,7 @@ function startDiagnostics() {
     let step = 0;
     const measure = async (c) => {
       badge.textContent = 'GPU test ' + (++step) + ': ' + c.name + '  (stand still)';
-      Module._dotd_web_gpu_test(c.mask || 0, 0, scale);
+      Module._dotd_web_gpu_test(c.mask || 0, 0, c.scale || scale);
       Module._dotd_web_gpu_test2(c.itemStage !== undefined ? c.itemStage : -1, c.from || 0, c.to || 0, c.sync || 0, -1);
       setUnscaled(!!c.unscaled);
       Module._dotd_web_gpu_opaque(c.opaque || 0);
@@ -926,17 +930,16 @@ function startDiagnostics() {
     const stageItems = [];
     for (let s = 0; s < 23; ++s) stageItems.push(Module._dotd_web_stage_items(s));
     if (fixes) {
-      const near = {name: 'opaque near to far', opaque: 1}, pre = {name: 'opaque depth pre-pass', opaque: 2};
-      const both = {name: 'opaque near to far + depth pre-pass', opaque: 3};
-      await run([near, pre, both, Object.assign({}, near), Object.assign({}, pre), Object.assign({}, both),
-                 {name: 'stage 5 off (best case)', mask: 1 << 5}]);
+      const causes = [{name: 'opaque: no pixels (1x1 scissor)', opaque: 4}, {name: 'opaque: no shading (depth never)', opaque: 8},
+                      {name: 'opaque: 1x1 textures', opaque: 16}, {name: 'half the pixels', scale: Math.max(25, Math.round(scale / 2))}];
+      await run(causes.concat(causes.map((c) => Object.assign({}, c)), [{name: 'stage 5 off (best case)', mask: 1 << 5}]));
       saved();
       Module._dotd_web_gpu_opaque(0);
       post({type: 'gputest', kind: 'fixes', t: Date.now(), stageItems, results});
       const lines = results.filter((r) => r.name !== 'baseline').map((r) => r.name + ': ' + r.fps + ' fps (baseline ' +
           r.baselineFps + ', ' + (r.msSaved >= 0 ? '-' : '+') + Math.abs(r.msSaved) + ' ms/frame)');
-      addLog('diag: fix test:\n  ' + lines.join('\n  '));
-      badge.textContent = 'Fix test done';
+      addLog('diag: cause test:\n  ' + lines.join('\n  '));
+      badge.textContent = 'Cause test done';
       testing = false;
       return;
     }

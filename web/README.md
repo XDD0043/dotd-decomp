@@ -62,7 +62,7 @@ run_wasm.bat            (repo root)                          ->  serves it on ht
   `?DOTD_GFX_STATS=600` logs frame statistics and every long frame with what it spent ("gfxstats hitch", and
   "web: the game frame took ... of which ... waiting for file reads"); `?DOTD_SHADER_LIST=off` runs without the
   shader variant list; `?DOTD_SHADER_SALT=word` makes every shader new to the browser's shader cache (the timings
-  of a first visit). The log is under the picture ("Show log") and in the browser's console.
+  of a first visit). The log is in the browser's console (the page's "Show log" box was removed on 2026-11-28; `?diag` still sends it).
 - **Input:** the same as the native build (SDL: keyboard in RPCS3's default layout, gamepads through the browser's
   Gamepad API), and a pad drawn on a touch screen ("Phones"). Click the page once so the browser lets the sound
   start.
@@ -134,6 +134,21 @@ styles and the "pad" script):
   in LVL010's slow spot: no gain (28 fps with and without). `DOTD_ALPHATEST=0` (a measurement only: no alpha-test
   `discard` in any pixel shader, cut-outs draw solid) gained nothing either (~28-29 fps, both switches on): the cost
   is the visible world pixels' shading itself, not precision, early depth rejection or the draw order.
+- **Light arrays (2026-11-28, on by default on the web, `?DOTD_SCALARIZE=0` turns it off; natively off, `=1` on):**
+  with it the Adreno 730 runs LVL010's arena at the display's 120 fps (vsync bound), 25-37 fps without. LVL010 ran at ~100 fps on
+  the Adreno 730 in the first fight and at 25-37 fps in the arena after its cutscene. The cause test there: stage 5
+  off 93 fps, its pixel shading rejected ("no shading") 86, 1x1 textures no gain, so ~28 ms of the ~40 ms frame is
+  the opaque world's pixel shaders. The variant statistics (`DOTD_VARIANT_STATS`, gpuprof.h) on the replay of capture G
+  show why only there: the opaque world covers about the same pixels in both places (1.5-2.5 screens a frame), but the
+  fight's world draws with a variant without point lights and the arena's with `PointLight=1`. That variant only adds
+  a few instructions (a distance, an attenuation, a dot product, one more read of the diffuse texture), and it brings
+  arrays into the pixel shader: the input `v_m_af4LightTS[1]`, copied into a struct, and the global
+  `g_af4PointLight[1]`, written and read in loops of one. Adreno's compiler is known to put such arrays in slow memory.
+  The switch (`platform/gfx/glsl_scalarize.h`) unrolls the loops with a literal count and writes every such array as
+  plain variables (`name_0`, `name_1`, ...) in both stages; uniform arrays and the bone palette stay. Checked natively
+  on the whole capture G replay (85,080 frames hashed per 80x80 tile): 786 frames have a tile that differs, and the six
+  of them captured as pictures differ in at most 11 pixels by 1/255 (rounding from the reordered maths); all 399
+  variants built, none kept an array.
 - **Still open for phones:** the page asks for 1 GB of wasm memory at the start; the video decoding speed (above).
 
 ### Trying it on a phone without a host
@@ -381,11 +396,21 @@ without one) prints a timeline and compares the slow windows (`--slow 30` fps) w
   of the renderer against baselines taken in between: the picture at 75 % and 50 % of its pixels, each render stage
   that draws something switched off, all 3D stages (0-16) off; then 14 s of measured frames. The table of frame time
   saved per switch goes to the log, the server and `diag_report.py` ("GPU test").
-- **Fix test** (the next button, ~35 s): the opaque queues near to far, with a depth pre-pass (the same items first
-  with the colour writes off), and both, each twice, against baselines and "stage 5 off" as the best case. The
-  original sorts every sorted queue far to near (`CompareFarToNear`: squared distance, descending), so a phone's GPU
-  shades hidden world pixels again and again; neither mode changes the picture (LVL010: 1 pixel of 227,840 differed).
-  `DOTD_OPAQUE=reverse,prepass` in the address sets them from the start.
+- **Cause test** (the next button, ~45 s; 2026-11-28, it replaced the fix test below): which part of the opaque
+  queues' cost the GPU pays, each switch twice against baselines and "stage 5 off" as the best case (gpuprof.h
+  `OpaqueMode` bits 2-4 -> `gfx::SetDrawExperiment`, on the opaque queues' draws only): **no pixels** (a 1x1 scissor:
+  the geometry is still sent, binned and clipped), **no shading** (a depth test that never passes: vertices and
+  rasterisation stay, the pixel shader is rejected early), **1x1 textures** (no texture bandwidth), **half the pixels**
+  (the resolution scale). Read it as: "no pixels" saves little = geometry / binning / commands; "no shading" saves
+  nearly all = the pixel shaders; "1x1 textures" saves most = texture reads. Open the page with `&DOTD_ALPHATEST=0`
+  for it (no shader with a `discard`, so a GPU can reject early in "no shading"; cut-outs draw solid meanwhile).
+  `DOTD_OPAQUE=nopixels|noshading|tinytex` in the address sets one from the start (natively too; checked on the
+  LVL010 arena replay: the world's opaque items vanish or turn white, nothing else changes).
+- **Fix test** (2026-11-19, no longer a button; `DOTD_OPAQUE=reverse,prepass` still sets its modes): the opaque queues
+  near to far, with a depth pre-pass (the same items first with the colour writes off), and both. The original sorts
+  every sorted queue far to near (`CompareFarToNear`: squared distance, descending), so a phone's GPU shades hidden
+  world pixels again and again; neither mode changes the picture (LVL010: 1 pixel of 227,840 differed). On the Adreno
+  730: near to far no gain, the pre-pass up to twice the cost.
 - The switches (also as address parameters, natively too): `DOTD_SKIP_STAGES=5,9` (stages not drawn:
   `platform/gfx/gpuprof.h`, the hook in `RenderQueue::Execute`), `DOTD_RES_SCALE=0.5` (the internal target and every
   render target of its size at that fraction of the pixels; the game still sees 1280x720: `gfx::SetResolutionScale`),

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "platform/gfx/gl.h"
+#include "platform/gfx/gpuprof.h"
 #include "platform/gfx/perf.h"
 #include "platform/log.h"
 
@@ -234,11 +235,13 @@ void DrawMesh(uint32_t id, uint32_t mode, bool indexed, uint32_t minIndex, uint3
         }
     }
     ApplyAlphaCoverage();  // (device.cpp: on for this draw only when its SetAlphaTest asked for it)
+    const bool counted = gpuprof::VariantDrawBegin();  // DEV (gpuprof.h): the variant statistics' frames only
     if (indexed && mesh.ibo != 0) {
         glDrawRangeElements(mode, minIndex, maxIndex, static_cast<GLsizei>(count), GL_UNSIGNED_INT, nullptr);
     } else {
         glDrawArrays(mode, static_cast<GLint>(first), static_cast<GLsizei>(count));
     }
+    if (counted) gpuprof::VariantDrawEnd(GlBoundProgram(), count);
     g_attribKnown &= ~mesh.enabledMask;  // the slots with arrays: their constants may be undefined after the draw
     g_defaultsApplied &= ~mesh.enabledMask;
 }

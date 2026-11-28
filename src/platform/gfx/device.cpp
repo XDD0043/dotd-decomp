@@ -782,6 +782,23 @@ void SetColorWrite(bool on) {
 }
 
 namespace {
+int g_drawExperiment = 0;  // DEV: device.h SetDrawExperiment
+}  // namespace
+
+void SetDrawExperiment(int bits) {
+    if (!g_ready || bits == g_drawExperiment) return;
+    if (((bits ^ g_drawExperiment) & 1) != 0) {
+        if ((bits & 1) != 0) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, 1, 1);
+        } else {
+            glDisable(GL_SCISSOR_TEST);
+        }
+    }
+    g_drawExperiment = bits;
+}
+
+namespace {
 // The internal target and every screen-sized target with width x height pixels (at the shift's fraction) from now on.
 void ResizePixels(int width, int height) {
     if (width == g_width && height == g_height) return;
@@ -1049,6 +1066,7 @@ void AntialiasScene() {
 
 void Shutdown() {
     if (!g_ready) return;
+    cg::StopPrebuild();  // (its threads use contexts that share this one's objects)
     perf::Shutdown();
     ReleaseStreamMeshes();  // mesh.h: while the context and IsReady() are still there
     g_ready = false;
@@ -1318,7 +1336,7 @@ void ApplyState(const DrawState& state) {
     }
     if (state.depthTest) {
         GlCap(GL_DEPTH_TEST, true);
-        GlDepthFunc(GL_LEQUAL);
+        GlDepthFunc((g_drawExperiment & 2) != 0 ? GL_NEVER : GL_LEQUAL);  // (DEV: SetDrawExperiment)
     } else {
         GlCap(GL_DEPTH_TEST, false);
     }
@@ -1342,6 +1360,7 @@ void BindTarget() {
 // mesh.h: a texture unit's texture and sampler state (the shader's samplers sit on the units of their registers).
 void BindTextureUnit(int unit, uint32_t texture, const DrawState& state) {
     if (!g_ready) return;
+    if ((g_drawExperiment & 4) != 0) texture = 0;  // (DEV: SetDrawExperiment, every texture a 1x1 one)
     GlActiveTexture(unit);
     GlBindTexture2D(texture != 0 ? texture : g_whiteTex);
     if (texture != 0) ApplySamplerState(texture, state);
@@ -1373,6 +1392,8 @@ void GlUseProgram(uint32_t program) {
     g_program = program;
     g_programKnown = true;
 }
+
+uint32_t GlBoundProgram() { return g_programKnown ? g_program : 0; }
 
 void GlBindVertexArray(uint32_t vao) {
     if (g_vaoKnown && g_boundVao == vao) return;

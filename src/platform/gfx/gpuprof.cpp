@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "platform/gfx/cg_program.h"
 #include "platform/gfx/gl.h"
 #include "platform/gfx/perf.h"
 #include "platform/log.h"
@@ -55,6 +56,47 @@ Segment g_acc[kSegments];
 std::map<std::string, uint32_t> g_classes[kStages];
 uint32_t g_measured = 0;
 double g_frameMs = 0.0, g_drainMs = 0.0, g_finishMs = 0.0;
+
+// The variant statistics (gpuprof.h).
+FILE* g_variantFile = nullptr;
+int g_variantEvery = 60;
+uint32_t g_variantFrame = 0;
+bool g_variantCounting = false;
+int g_currentStage = -1;
+struct VariantDraw {
+    GLuint query;
+    int stage;
+    uint32_t program, vertices;
+};
+std::vector<VariantDraw> g_variantDraws;
+std::vector<GLuint> g_variantQueries;  // created, reused every counted frame
+std::map<uint32_t, bool> g_variantDescribed;
+
+void WriteVariantFrame() {
+    struct Sum {
+        uint32_t draws = 0;
+        uint64_t vertices = 0, samples = 0;
+    };
+    std::map<std::pair<int, uint32_t>, Sum> sums;
+    for (const VariantDraw& d : g_variantDraws) {
+        GLuint samples = 0;
+        gl::glGetQueryObjectuiv(d.query, GL_QUERY_RESULT, &samples);
+        Sum& s = sums[{d.stage, d.program}];
+        ++s.draws;
+        s.vertices += d.vertices;
+        s.samples += samples;
+    }
+    for (const auto& [key, s] : sums) {
+        if (!g_variantDescribed[key.second]) {
+            g_variantDescribed[key.second] = true;
+            std::fprintf(g_variantFile, "program\t%u\t%s\n", key.second, cg::DescribeProgram(key.second).c_str());
+        }
+        std::fprintf(g_variantFile, "draw\t%u\t%d\t%u\t%u\t%llu\t%llu\n", g_variantFrame, key.first, key.second, s.draws,
+                     static_cast<unsigned long long>(s.vertices), static_cast<unsigned long long>(s.samples));
+    }
+    std::fflush(g_variantFile);
+    g_variantDraws.clear();
+}
 
 double Ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
@@ -133,6 +175,13 @@ void Report() {
 }  // namespace
 
 void Init() {
+#ifndef __EMSCRIPTEN__
+    if (const char* path = std::getenv("DOTD_VARIANT_STATS")) {
+        g_variantFile = std::fopen(path, "w");
+        if (const char* every = std::getenv("DOTD_VARIANT_STATS_EVERY")) g_variantEvery = std::max(1, std::atoi(every));
+        DOTD_LOG("gpuprof: variant statistics every %d frames into %s%s", g_variantEvery, path, g_variantFile ? "" : " (cannot open)");
+    }
+#endif
     if (const char* every = std::getenv("DOTD_GPU_PROF")) SetMeasureEvery(std::atoi(every));
     if (const char* skip = std::getenv("DOTD_SKIP_STAGES")) {
         uint32_t mask = 0;
@@ -149,7 +198,9 @@ void Init() {
         SetSkipMask(mask);
     }
     if (const char* opaque = std::getenv("DOTD_OPAQUE")) {
-        SetOpaqueMode((std::strstr(opaque, "reverse") ? kOpaqueReverse : 0) | (std::strstr(opaque, "prepass") ? kOpaquePrepass : 0));
+        SetOpaqueMode((std::strstr(opaque, "reverse") ? kOpaqueReverse : 0) | (std::strstr(opaque, "prepass") ? kOpaquePrepass : 0) |
+                      (std::strstr(opaque, "nopixels") ? kOpaqueNoPixels : 0) | (std::strstr(opaque, "noshading") ? kOpaqueNoShading : 0) |
+                      (std::strstr(opaque, "tinytex") ? kOpaqueTinyTextures : 0));
     }
 }
 
@@ -199,6 +250,7 @@ uint32_t StageItems(int stage) { return stage >= 0 && stage < kStages ? g_items[
 bool Measuring() { return g_measuring; }
 
 void FrameStart() {
+    if (g_variantFile != nullptr) g_variantCounting = ++g_variantFrame % static_cast<uint32_t>(g_variantEvery) == 0;
     if (g_every == 0 || !gl::glFinish || ++g_sinceMeasured < g_every) return;
     g_sinceMeasured = 0;
     g_measuring = true;
@@ -219,11 +271,13 @@ void FrameStart() {
 
 void BeginStage(int stage, uint32_t items) {
     if (stage < 0 || stage >= kStages) return;
+    g_currentStage = stage;
     g_items[stage] = items;
     if (g_measuring) Mark(stage);
 }
 
 void EndStage(int stage) {
+    g_currentStage = -1;
     if (g_measuring && stage >= 0 && stage < kStages) {
         Mark(kAfter + stage);
     } else if (g_sync == 1) {
@@ -237,7 +291,30 @@ void NoteItem(int stage, const char* className) {
     if (g_measuring && stage >= 0 && stage < kStages) ++g_classes[stage][className != nullptr ? className : "?"];
 }
 
+bool VariantDrawBegin() {
+    if (!g_variantCounting) return false;
+    const size_t i = g_variantDraws.size();
+    if (i >= g_variantQueries.size()) {
+        GLuint q = 0;
+        gl::glGenQueries(1, &q);
+        g_variantQueries.push_back(q);
+    }
+    gl::glBeginQuery(GL_SAMPLES_PASSED, g_variantQueries[i]);
+    g_variantDraws.push_back({g_variantQueries[i], g_currentStage, 0, 0});
+    return true;
+}
+
+void VariantDrawEnd(uint32_t program, uint32_t vertices) {
+    gl::glEndQuery(GL_SAMPLES_PASSED);
+    g_variantDraws.back().program = program;
+    g_variantDraws.back().vertices = vertices;
+}
+
 void FrameEnd() {
+    if (g_variantCounting) {
+        WriteVariantFrame();
+        g_variantCounting = false;
+    }
     if (!g_measuring) return;
     Mark(-1);
     g_measuring = false;

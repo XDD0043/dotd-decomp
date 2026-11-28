@@ -49,9 +49,20 @@ bool Describing(int stage);
 // The opaque queues' draw experiments (DOTD_OPAQUE=reverse,prepass or the page's fix test): bit 0 draws them near to
 // far (the original sorts every sorted queue far to near: the GPU then shades hidden pixels again and again), bit 1
 // draws each opaque queue first with the colour writes off (depth only), then as usual (each pixel shaded once).
-enum OpaqueMode : int { kOpaqueReverse = 1, kOpaquePrepass = 2 };
+// The cause test's bits (device.h SetDrawExperiment, shifted down by 2, for the opaque queues only): bit 2 no pixels,
+// bit 3 no shading, bit 4 every texture 1x1.
+enum OpaqueMode : int { kOpaqueReverse = 1, kOpaquePrepass = 2, kOpaqueNoPixels = 4, kOpaqueNoShading = 8, kOpaqueTinyTextures = 16 };
 void SetOpaqueMode(int mode);
 int OpaqueMode();  // a measured frame and the described stage: NoteItemDescription is wanted
 void NoteItemDescription(uint32_t index, const char* text);
+
+// Variant statistics (DEV, desktop GL only: DOTD_VARIANT_STATS=<file>, DOTD_VARIANT_STATS_EVERY=N, default 60): in
+// every Nth frame each mesh draw (mesh.cpp DrawMesh) is wrapped in a GL_SAMPLES_PASSED query, and at the frame's end
+// one line per (stage, GL program) is appended to the file: frame, stage, program, draws, vertices, samples (the
+// fragments that passed the depth test: without a discard, the pixels the GPU shaded). A program's description
+// (cg_program.h DescribeProgram: its define list) is written once, on a "program" line, before its first use. Draws
+// outside a stage are stage -1. Measure without anti-aliasing: a multisampled target counts samples, not pixels.
+bool VariantDrawBegin();  // true: this draw is counted (VariantDrawEnd after it)
+void VariantDrawEnd(uint32_t program, uint32_t vertices);
 
 }  // namespace dotd::gfx::gpuprof

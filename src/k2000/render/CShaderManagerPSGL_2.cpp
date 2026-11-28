@@ -59,6 +59,8 @@
 #include "platform/gfx/mesh.h"
 #include "platform/gfx/raster.h"
 #include "platform/heap_fill.h"
+#include "platform/hostfs.h"
+#include "platform/log.h"
 
 // 0x000ffb58 CShaderManagerPSGL_Load: the base's Load (0xf8888), then 1.
 int32_t CShaderManagerPSGL::Load(IKFile* file, int32_t type) {
@@ -328,8 +330,80 @@ void ShaderManagerPSGL_PrewarmLevelPrograms(int32_t level) {
         std::string error;
         if (!cg::InitSources(path.c_str(), &error)) return;
     }
+    // The prebuild (cg_program.h): started once, at the first level load (the boot's LVL000: the front end then runs
+    // while the programs build), with every key of the original's compiled-shader cache; a gameplay level's load waits
+    // for what is left, behind its loading screen.
+    static bool s_prebuildStarted = false;
+    if (!s_prebuildStarted) {
+        s_prebuildStarted = true;
+        std::vector<ShaderVariantKey> keys;
+        ReadShaderCacheKeys(&keys);
+        std::vector<std::vector<cg::Define>> variants;
+        variants.reserve(keys.size());
+        for (const ShaderVariantKey& key : keys) variants.push_back(ShaderGen_CollectExternFragments(key));
+        cg::StartPrebuild(variants);
+    }
+    if (level != 0) cg::FinishPrebuild();
     // Each program's uniform bindings too (UniformsOf: the locations, one driver round trip per uniform).
     cg::PrewarmVariantGroup(level, [](const cg::Program* program) { UniformsOf(program); });
+}
+
+// PLATFORM (perf): see CShaderManagerPSGL.h. The file's layout is the original's reader's
+// (CShaderManagerPSGL_LoadShaderCache_maybe 0xfaf98, ShaderCacheEntry_Read_maybe 0xf21e8): two sections (vertex, then
+// pixel programs), each a little-endian count and that many entries; an entry is the key (mode u32, dualBlend u32,
+// then the bytes dirLights, specialLights, pointLights, spotLights, texCoords, weights, fogType, then flags u32) and
+// the program (a word count and that many words of NV40 code, skipped here).
+bool ReadShaderCacheKeys(std::vector<ShaderVariantKey>* keys) {
+    keys->clear();
+    namespace hostfs = dotd::platform::hostfs;
+    const std::string path = dotd::platform::GetConfig().usrdir + "/Shader/ps3/shfct.bin";
+    hostfs::File* file = hostfs::Open(path);
+    if (file == nullptr) {
+        DOTD_LOG("shader: %s not found: its programs are not built ahead", path.c_str());
+        return false;
+    }
+    bool ok = true;
+    uint64_t position = 0;
+    auto read = [&](void* out, size_t bytes) {
+        if (ok && hostfs::Read(file, out, bytes) == bytes) {
+            position += bytes;
+            return;
+        }
+        ok = false;
+    };
+    auto u32 = [&]() {
+        uint8_t b[4] = {0, 0, 0, 0};
+        read(b, 4);
+        return static_cast<uint32_t>(b[0]) | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
+               static_cast<uint32_t>(b[3]) << 24;
+    };
+    for (int section = 0; section < 2 && ok; ++section) {
+        const uint32_t count = u32();
+        if (count > 100000) ok = false;
+        for (uint32_t i = 0; i < count && ok; ++i) {
+            ShaderVariantKey key;
+            ShaderVariantKey_Init(&key);
+            key.mode = u32();
+            key.dualBlend = u32();
+            uint8_t b[7] = {0, 0, 0, 0, 0, 0, 0};
+            read(b, sizeof b);
+            key.dirLights = b[0];
+            key.specialLights = b[1];
+            key.pointLights = b[2];
+            key.spotLights = b[3];
+            key.texCoords = b[4];
+            key.weights = b[5];
+            key.fogType = b[6];
+            key.flags = u32();
+            const uint32_t words = u32();
+            position += static_cast<uint64_t>(words) * 4;
+            if (ok && !hostfs::Seek(file, position)) ok = false;
+            if (ok) keys->push_back(key);
+        }
+    }
+    hostfs::Close(file);
+    if (!ok) DOTD_LOG("shader: %s ends early: %zu keys read", path.c_str(), keys->size());
+    return ok;
 }
 
 // 0x000ff778 PreparePSGLAtomicMeshShaders: ConstructMeshShaderPassState(atomic, material), the key

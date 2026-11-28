@@ -53,3 +53,10 @@ frame_rate = 60
 # Used for pacing only when the display refresh is a multiple of frame_rate (60/120/240 Hz);
 # otherwise a timer paces the frames with vsync off.
 vsync = 1
+
+# Build every shader program the game can ask for from the start (1, the default): the keys of the game's own compiled
+# shader cache (Shader/ps3/shfct.bin) and the ones remembered from earlier runs, built while the logos and menus run;
+# the first level's loading screen waits for what is left. The graphics driver keeps the compiled programs in its own
+# cache, so this takes a few seconds; the first run after a driver update takes about a minute (the menus run slowly
+# meanwhile). 0 = each program is built at its first use, as before. Command line: --shader-prebuild 0|1.
+# shader_prebuild = 1

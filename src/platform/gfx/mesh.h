@@ -123,6 +123,7 @@ void GlCullFace(uint32_t mode);
 // glBindBuffer(GL_ELEMENT_ARRAY_BUFFER) is only called with the buffer's own vertex array object bound through
 // GlBindVertexArray.
 void GlUseProgram(uint32_t program);
+uint32_t GlBoundProgram();  // DEV (gpuprof.h, the variant statistics): the program GlUseProgram last bound
 void GlBindVertexArray(uint32_t vao);
 void GlDeleteVertexArray(uint32_t vao);
 // DrawMesh keeps the constant values it gave the shader input slots without an array (glVertexAttrib4f: context state)

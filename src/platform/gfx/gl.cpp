@@ -44,6 +44,11 @@ std::string ShaderSourceForContext(const char* glsl330) {
         if (salt != nullptr && *salt != 0) text += std::string("const float dotd_salt_") + salt + " = 1.0;";
         return text;
     }
+#else
+    // DEV (DOTD_SHADER_SALT=word): the same natively: the driver's shader cache has never seen the texts (a first run,
+    // or the first run after a driver update).
+    static const char* const salt = std::getenv("DOTD_SHADER_SALT");
+    if (salt != nullptr && *salt != 0) return std::string(glsl330) + "\nconst float dotd_salt_" + salt + " = 1.0;\n";
 #endif
     return glsl330;
 }

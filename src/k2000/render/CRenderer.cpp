@@ -328,7 +328,11 @@ void RenderQueue::Execute(IKTime* frameClock) {
         dotd::gfx::SetColorWrite(true);
         m_count = count;
     }
+    // DEV (gpuprof.h): the cause test's switches, on this queue's draws only.
+    const int experiment = m_type == kOpaque ? (dotd::gfx::gpuprof::OpaqueMode() >> 2) & 7 : 0;
+    if (experiment != 0) dotd::gfx::SetDrawExperiment(experiment);
     ExecuteItems(frameClock, stage);
+    if (experiment != 0) dotd::gfx::SetDrawExperiment(0);
     dotd::gfx::gpuprof::EndStage(stage);
 }
 

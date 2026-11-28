@@ -52,6 +52,9 @@ struct Statistics {
 };
 Statistics GetStatistics();
 void DestroyPrograms();
+// DEV (gpuprof.h, the variant statistics): the define list of the variant whose GL program this is, and its pixel
+// shader's id and GLSL size; empty for a program that is not the uber-shader's.
+std::string DescribeProgram(uint32_t glProgram);
 // Counts the DestroyPrograms calls: a Program* kept outside (ShaderVariant_GetProgram's cache by key) is valid only while
 // this has the value it had when the pointer was taken.
 uint32_t ProgramsGeneration();
@@ -89,5 +92,25 @@ void SetVariantGroup(int group);
 // Builds the programs of the group's listed variants that are not built yet and calls `built` (when given) with each
 // one that linked. Returns how many it built; 0 without a list or a GL device.
 int PrewarmVariantGroup(int group, void (*built)(const Program* program));
+
+// ---- the prebuild (perf, native: every shader program built before play needs it) ---------------------------------------
+// StartPrebuild queues the variants given plus every variant of the list (all groups) that is not built yet.
+// Translation threads translate them (the Cg translation is pure CPU work, about 3.5 ms a variant); PollBuilds, once per
+// frame, hands the translated ones to the driver and finishes the built ones, about 2 ms of the main thread per frame
+// (with parallel_shader_compile, which the prebuild turns on, a driver that honours it compiles on its own threads).
+// AMD's GL driver compiles inside glCompileShader / glLinkProgram anyway and serialises the compiles of all contexts, so
+// there a program costs the main thread 1-2 ms with the driver's shader cache warm (2799 variants: 6.6 s beside the
+// boot screens at 165 fps) and 10-120 ms cold (the first run after a driver update: about a minute of slow front-end
+// frames). A GetProgram of a variant still queued builds it at once (as a first use did before). FinishPrebuild waits
+// for all that is left (a level's loading screen). The programs are the ones their first use builds: what is drawn
+// does not change.
+// EnablePrebuild(on): dotd.exe's shader_prebuild; the environment variable DOTD_SHADER_PREBUILD=0 / 1 wins over it.
+// Without a call and without the variable StartPrebuild does nothing (the tests).
+void EnablePrebuild(bool on);
+void StartPrebuild(const std::vector<std::vector<Define>>& variants);
+bool PrebuildRunning();
+void FinishPrebuild();
+// The threads stopped and the builds not finished dropped (they build at first use): gfx::Shutdown, before the context goes.
+void StopPrebuild();
 
 }  // namespace dotd::gfx::cg

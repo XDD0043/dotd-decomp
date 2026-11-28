@@ -79,6 +79,11 @@ bool AlphaToCoverageEnabled();
 void AntialiasScene();
 // The colour writes on or off (glColorMask): off for a depth-only pass (gpuprof.h, the opaque depth pre-pass).
 void SetColorWrite(bool on);
+// DEV (gpuprof.h, the page's cause test): what the draws from now on skip, to find which part of a stage costs the GPU
+// its time. Bit 0: no pixels (a 1x1 scissor: the geometry is still sent, binned and clipped); bit 1: no shading (the
+// depth test never passes: vertices and rasterisation stay, the pixel shader is rejected early where the GPU can);
+// bit 2: every texture a 1x1 one (no texture bandwidth). 0 = off (the default).
+void SetDrawExperiment(int bits);
 
 void BeginFrame();  // binds the current render target (the internal one unless SetRenderTarget chose another)
 void Clear(float r, float g, float b, float a);

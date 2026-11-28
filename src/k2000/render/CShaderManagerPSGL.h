@@ -3,6 +3,8 @@
 // global 0x00c685e0 points to it. The layout before +0x64 is not modelled (the fields below carry their PS3 offsets
 // in comments; the variant key +0x4c lives in CShaderManagerPSGL_2.cpp).
 #pragma once
+#include <vector>
+
 #include "k2000/core/IKUpdatable.h"
 #include "k2000/render/CKShaderRequestQueue.h"
 
@@ -91,6 +93,11 @@ void InstallPSGLMeshCallbacks(CShaderManagerPSGL* manager);
 // and the variants built from here on are listed under the level. CKGameLoop's level load calls it once the level is
 // in, before its loading screen goes: play then does not stop for a shader build. Nothing without a GL device.
 void ShaderManagerPSGL_PrewarmLevelPrograms(int32_t level);
+// PLATFORM (perf): the keys of the original's compiled-shader cache (USRDIR/Shader/ps3/shfct.bin, 2665 vertex and 1207
+// pixel programs, which the PS3 loads at boot; 2671 distinct keys) for the prebuild (cg_program.h): each key's program is
+// the one ShaderVariant_GetProgram builds at its first draw. False (and what was read) when the file is missing or short.
+struct ShaderVariantKey;
+bool ReadShaderCacheKeys(std::vector<ShaderVariantKey>* keys);
 
 // 0x000f7fd8 BeginRenderCameraUpdate: BeginCameraUpdateAndCacheShaderMatrices 0x247ff8 (RwCameraBeginUpdate, then with the
 // shader pipelines the view and projection copied into the shader matrix cache); the camera or null.

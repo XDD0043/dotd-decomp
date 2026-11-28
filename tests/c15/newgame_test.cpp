@@ -898,6 +898,17 @@ int main() {
         config.hiddenWindow = true;
         config.vsync = false;
         config.frameRate = 0;
+        // DEV (DOTD_NEWGAME_WINDOW=vsync|novsync|timerN): a visible window as dotd.exe makes it (the size from
+        // DOTD_RESOLUTION, fitted to the screen), with the swap waiting for the display (vsync), not (novsync), or the
+        // frames paced to N per second by sdl/app.cpp's timer with vsync off (timer165): the present path of real play,
+        // timed. (The replay's game clock is its own: only the wall time follows the pacing.)
+        if (const char* window = std::getenv("DOTD_NEWGAME_WINDOW")) {
+            config.hiddenWindow = false;
+            config.vsync = std::strcmp(window, "vsync") == 0;
+            if (std::strncmp(window, "timer", 5) == 0) config.frameRate = std::atoi(window + 5);
+            config.windowWidth = screen.pixelWidth;
+            config.windowHeight = screen.pixelHeight;
+        }
         if (!(dotd::platform::sdl::Init(config) && dotd::gfx::Init(screen.gameWidth, screen.gameHeight))) {
             std::printf("newgame: no OpenGL 3.3 device\n");
             return 77;

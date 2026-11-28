@@ -110,6 +110,7 @@ void Apply(Config& c, const std::string& key, const std::string& value) {
     else if (key == "frame_rate") c.frameRate = std::atoi(value.c_str());
     else if (key == "fps") c.fps = std::atoi(value.c_str());
     else if (key == "show_fps") c.showFps = std::atoi(value.c_str()) != 0;
+    else if (key == "shader_prebuild") c.shaderPrebuild = std::atoi(value.c_str()) != 0;
     else if (key.compare(0, 4, "key_") == 0) c.keyBindings.emplace_back(key.substr(4), value);  // (sdl/app.cpp checks them)
     else CONFIG_WARN("config: WARNING: dotd.ini: unknown key '%s'; ignored", key.c_str());
 }
@@ -162,6 +163,7 @@ const Option kOptions[] = {
     {"--resolution", Value::kSize, false},
     {"--window", Value::kSize, false},
     {"--show-fps", Value::kOptional01, false},
+    {"--shader-prebuild", Value::kOptional01, false},
     // main.cpp
     {"--frames", Value::kInt, true},
     {"--headless", Value::kNone, true},
@@ -328,6 +330,8 @@ bool LoadConfig(int argc, char** argv, Config& out) {
             }
         } else if (std::strcmp(a, "--show-fps") == 0) {
             c.showFps = value == nullptr || value[0] == '1';
+        } else if (std::strcmp(a, "--shader-prebuild") == 0) {
+            c.shaderPrebuild = value == nullptr || value[0] == '1';
         }
     }
     // --fps N (any N but 60; negative = 60): the pacer's target and the 60 Hz timing calculation (platform/fps.h).

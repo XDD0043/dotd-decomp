@@ -121,6 +121,9 @@ enum : GLenum {
     GL_DRAW_FRAMEBUFFER = 0x8CA9,
     GL_MAX_SAMPLES = 0x8D57,
     GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E,
+    // DEV (gpuprof.h, the variant statistics; desktop GL only: ES has only the ANY_SAMPLES queries).
+    GL_SAMPLES_PASSED = 0x8914,
+    GL_QUERY_RESULT = 0x8866,
 };
 
 #define DOTD_GL_FUNCTIONS(X)                                                                            \
@@ -207,7 +210,11 @@ enum : GLenum {
                                 GLbitfield mask, GLenum filter))\
     X(void, glVertexAttrib4f, (GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w))\
     X(void, glDisableVertexAttribArray, (GLuint index))\
-    X(void, glDrawRangeElements, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices))
+    X(void, glDrawRangeElements, (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices))\
+    X(void, glGenQueries, (GLsizei n, GLuint* ids))\
+    X(void, glBeginQuery, (GLenum target, GLuint id))\
+    X(void, glEndQuery, (GLenum target))\
+    X(void, glGetQueryObjectuiv, (GLuint id, GLenum pname, GLuint* params))
 
 namespace dotd::gfx::gl {
 #define DOTD_GL_DECLARE(ret, name, args) typedef ret(DOTD_GLAPI* PFN_##name) args; extern PFN_##name name;

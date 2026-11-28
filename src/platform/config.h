@@ -58,6 +58,11 @@ struct Config {
     // the game's own debug text (CManager2d.cpp, DrawFpsCounter). Off by default natively, on in the web build
     // (?show-fps=0 turns it off).
     bool showFps = false;
+    // --shader-prebuild [0|1] / shader_prebuild = 0: every shader program the game can ask for (the original's compiled
+    // shader cache Shader/ps3/shfct.bin and the variant list) built from the start: translated on worker threads and
+    // compiled by the driver beside the front end, the rest waited for on the first level's loading screen; the driver's
+    // own shader cache makes later runs take seconds (platform/gfx/cg_program.h). On by default (dotd.exe only).
+    bool shaderPrebuild = true;
     // dotd.ini key_<action> = Key[, Key...]: the keyboard pad's keys for a button or stick direction (SDL key names:
     // X, Return, Space, PageDown, Keypad 0, ...; the actions and their defaults are sdl/app.cpp kKeyActions). The
     // launcher's Controls dialog writes them. In dotd.ini order: action (without "key_"), keys.
