@@ -68,6 +68,7 @@
 #include "Renderware/rt2d/Rt2d.h"
 #include "platform/config.h"
 #include "platform/frame_loop.h"
+#include "platform/net/coop_session.h"
 #include "Renderware/rwcore/RwIm3D.h"
 #include "k2000/geometry/CGeometry.h"
 #include "k2000/graphical/ui/CKFlashManager.h"
@@ -404,18 +405,54 @@ namespace {
 void DrawFpsCounter(CManager2d* manager) {
     Rt2dFont* font = manager->GetFont(0x29a);
     if (!dotd::platform::GetConfig().showFps || font == nullptr) return;
-    const float fps = dotd::platform::PresentedFps();
-    if (!(fps > 0.0f)) return;
-    char bytes[16];
-    std::snprintf(bytes, sizeof bytes, "%d", static_cast<int>(fps + 0.5f));
-    uint16_t wide[16];
-    for (size_t i = 0; i < sizeof bytes; ++i) wide[i] = static_cast<uint8_t>(bytes[i]);
-    const RwChar* text = (font->flag & 2) != 0 ? reinterpret_cast<const RwChar*>(wide) : bytes;
+
+    auto toFontStr = [font](const char* src, uint16_t* wideBuf, size_t cap) -> const RwChar* {
+        for (size_t i = 0; i < cap; ++i) {
+            wideBuf[i] = static_cast<uint8_t>(src[i]);
+            if (src[i] == '\0') break;
+        }
+        return (font->flag & 2) != 0 ? reinterpret_cast<const RwChar*>(wideBuf) : src;
+    };
+
+    int p1Fps = 0, p2Fps = 0;
+    const bool isCoop = dotd::platform::coop::GetPlayerFps(&p1Fps, &p2Fps);
+    char leftBytes[16] = {};
+    char rightBytes[16] = {};
+    uint16_t leftWide[16] = {};
+    uint16_t rightWide[16] = {};
+    if (isCoop) {
+        std::snprintf(leftBytes, sizeof leftBytes, "%d", p1Fps);
+        std::snprintf(rightBytes, sizeof rightBytes, "%d", p2Fps);
+    } else {
+        const float fps = dotd::platform::PresentedFps();
+        if (!(fps > 0.0f)) return;
+        std::snprintf(leftBytes, sizeof leftBytes, "%d", static_cast<int>(fps + 0.5f));
+    }
+
+    const RwChar* leftText = toFontStr(leftBytes, leftWide, sizeof leftBytes);
+    const RwChar* rightText = isCoop ? toFontStr(rightBytes, rightWide, sizeof rightBytes) : nullptr;
     static Rt2dBrush* s_brush = Rt2dBrushCreate();
-    const float height = 0.05f;   // of the screen's height
+    static Rt2dPath* s_slash = []() {
+        Rt2dPath* p = Rt2dPathCreate();
+        Rt2dPathMoveto(p, 0.07f, 0.14f);
+        Rt2dPathLineto(p, 0.19f, 0.14f);
+        Rt2dPathLineto(p, 0.43f, 0.84f);
+        Rt2dPathLineto(p, 0.31f, 0.84f);
+        Rt2dPathClose(p);
+        Rt2dPathUnlock(p);
+        return p;
+    }();
+
+    const float height = isCoop ? 0.036f : 0.05f;  // of the screen's height
     const float margin = 0.025f;
-    const float x = manager->m_fAspect - margin - Rt2dFontGetStringWidth(font, text, height);
+    const float leftW = Rt2dFontGetStringWidth(font, leftText, height);
+    const float slashW = isCoop ? 0.50f * height : 0.0f;
+    const float rightW = isCoop ? Rt2dFontGetStringWidth(font, rightText, height) : 0.0f;
+    const float totalW = leftW + slashW + rightW;
+    const float x = manager->m_fAspect - margin - totalW;
     const float y = 1.0f - margin - height;
+    const float shadow = height * 0.07f;
+
     PushRenderStates(g_pRenderStateRenderer);
     SetUIOverlayRenderStates();
     RwRGBA black = {0, 0, 0, 255};
@@ -423,14 +460,30 @@ void DrawFpsCounter(CManager2d* manager) {
     const struct {
         float x, y;
         RwRGBA* color;
-    } passes[] = {{x + 0.0035f, y - 0.0035f, &black}, {x, y, &yellow}};
+    } passes[] = {{x + shadow, y - shadow, &black}, {x, y, &yellow}};
     for (const auto& pass : passes) {
+        Rt2dBrushSetRGBA(s_brush, pass.color, pass.color, pass.color, pass.color);
         Rt2dCTMPush();
         Rt2dCTMTranslate(pass.x, pass.y);
-        Rt2dBrushSetRGBA(s_brush, pass.color, pass.color, pass.color, pass.color);
         RwV2d anchor = {0.0f, 0.0f};
-        Rt2dFontShow(font, text, height, &anchor, s_brush);
+        Rt2dFontShow(font, leftText, height, &anchor, s_brush);
         Rt2dCTMPop();
+
+        if (isCoop) {
+            // Font 0x29a has no '/' glyph, so draw a matching vector slash in glyph space.
+            Rt2dCTMPush();
+            Rt2dCTMTranslate(pass.x + leftW, pass.y);
+            Rt2dCTMScale(height, height);
+            Rt2dCTMTranslate(0.0f, -font->baseline);
+            Rt2dPathFill(s_slash, s_brush);
+            Rt2dCTMPop();
+
+            Rt2dCTMPush();
+            Rt2dCTMTranslate(pass.x + leftW + slashW, pass.y);
+            RwV2d rAnchor = {0.0f, 0.0f};
+            Rt2dFontShow(font, rightText, height, &rAnchor, s_brush);
+            Rt2dCTMPop();
+        }
     }
     PopRenderStates(g_pRenderStateRenderer);
 }

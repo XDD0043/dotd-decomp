@@ -16,29 +16,44 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>The Legend of Spyro: Dawn of the Dragon (dotd, web)</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow-x: hidden; background: #0b0b10; color: #c8c8d0; font: 13px/1.4 system-ui, sans-serif; }
-  #stage { display: flex; flex-direction: column; align-items: center; padding: 12px 0; }
-  #canvas { background: #000; outline: none; max-width: 100%; }
-  #status { margin: 8px 0 4px; min-height: 1.4em; }
-  #status.error { color: #ff8a80; }
-  #sound { display: none; margin: 0 0 6px; color: #ffe680; }
+  html { color-scheme: dark; }
+  html, body { margin: 0; min-height: 100%; overflow-x: hidden; color: #d6cec2; font: 13px/1.4 "Segoe UI", Tahoma, sans-serif;
+               background:
+                 radial-gradient(ellipse at 50% 35%, rgba(12, 8, 6, 0.22) 0%, rgba(10, 7, 5, 0.56) 68%, rgba(6, 4, 3, 0.82) 100%),
+                 linear-gradient(180deg, rgba(10, 7, 5, 0.28) 0%, rgba(10, 7, 5, 0.22) 50%, rgba(8, 6, 5, 0.84) 100%),
+                 url('bg.jpg') center top / cover no-repeat fixed,
+                 #0b0908; }
+  #stage { display: flex; flex-direction: column; align-items: center; padding: 14px 12px 18px; }
+  /* Never put CSS border or padding on #canvas: SDL3 probes canvas size by setting 1x1 and checking getBoundingClientRect(). */
+  #canvas { background: #000; outline: none; max-width: 100%;
+            box-shadow: 0 0 0 1px #4a3926, 0 12px 44px rgba(0, 0, 0, 0.88); }
+  #status { margin: 9px 0 4px; min-height: 1.4em; color: #cfc5b6; text-shadow: 0 1px 2px #000; }
+  #status.error { color: #e88c7d; }
+  #sound { display: none; margin: 0 0 6px; color: #e2be74; text-shadow: 0 1px 2px #000; }
   #info { display: flex; flex-direction: column; align-items: center; }
-  #bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
-  button { background: #1c1c26; color: inherit; border: 1px solid #34344a; border-radius: 4px; padding: 3px 10px; cursor: pointer; font: inherit; }
+  #bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center;
+         padding: 7px 14px; background: rgba(14, 11, 9, 0.84); border: 1px solid #3a2d20;
+         box-shadow: inset 0 1px 0 rgba(224, 188, 114, 0.08), 0 4px 16px rgba(0, 0, 0, 0.6); }
+  button { background: linear-gradient(180deg, #27201a 0%, #171310 100%); color: #dfd6c8;
+           border: 1px solid #4e3d2b; border-radius: 2px; padding: 4px 11px; cursor: pointer; font: inherit;
+           box-shadow: inset 0 1px 0 rgba(255, 232, 190, 0.08); }
+  button:hover:not(:disabled) { background: linear-gradient(180deg, #342a21 0%, #201914 100%); border-color: #7d613b; color: #f4ead8; }
+  button:active:not(:disabled) { background: #14100d; }
   /* (What is on or off is a check box: full screen, the 60 fps cap, vsync. A button is something done once.) */
   .check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; -webkit-user-select: none; user-select: none; }
-  .check input { margin: 0; width: 15px; height: 15px; accent-color: #e6b422; cursor: pointer; }
+  .check input { margin: 0; width: 14px; height: 14px; accent-color: #c29238; cursor: pointer; }
   #download { display: none; width: min(1280px, 96vw); margin: 2px 0 6px; }
-  #downloadTrack { height: 4px; background: #1c1c26; border-radius: 2px; overflow: hidden; }
-  #downloadBar { height: 100%; width: 0; background: #e6b422; }
-  #downloadText { margin-top: 3px; color: #8a8a98; font-size: 12px; }
-  #download.waiting #downloadText { color: #ffe680; }
-  #keys { color: #8a8a98; max-width: min(1280px, 96vw); margin-top: 6px; text-align: center; }  /* (a line of its own under the bar) */
+  #downloadTrack { height: 5px; background: #120e0c; border: 1px solid #3b2d20; overflow: hidden; }
+  #downloadBar { height: 100%; width: 0; background: linear-gradient(90deg, #9c6f22, #e0bc72); }
+  #downloadText { margin-top: 3px; color: #9c9184; font-size: 12px; text-shadow: 0 1px 2px #000; }
+  #download.waiting #downloadText { color: #e2be74; }
+  #keys { color: #968b7d; max-width: min(1280px, 96vw); margin-top: 7px; text-align: center; text-shadow: 0 1px 2px #000; }  /* (a line of its own under the bar) */
+  #buildMeta { margin-top: 4px; color: #8c7f70; font: 11px/1.3 ui-monospace, Consolas, monospace; letter-spacing: 0.05em; text-shadow: 0 1px 2px #000; }
   #touch, #menuClose { display: none; }
   button:disabled { opacity: 0.4; cursor: default; }
   /* (The resolution: a drop-down list on a desktop, < > in a touch screen's menu.) */
   .pick { display: inline-flex; align-items: center; gap: 6px; }
-  .pick select { background: #1c1c26; color: inherit; border: 1px solid #34344a; border-radius: 4px; padding: 2px 4px;
+  .pick select { background: #14100d; color: #dfd6c8; border: 1px solid #4e3d2b; border-radius: 2px; padding: 3px 6px;
                  font: inherit; cursor: pointer; }
   #resStep { display: none; align-items: center; gap: 8px; }
   #resValue { min-width: 6.5em; text-align: center; font-variant-numeric: tabular-nums; }
@@ -52,7 +67,7 @@
   body { --ar: 1.7777778; }
   body.fit { overflow: hidden; background: #000; overscroll-behavior: none; }
   body.fit #stage { position: fixed; inset: 0; padding: 0; display: block; }
-  body.fit #canvas { position: absolute; left: 0; top: 0; max-width: none; visibility: hidden; }
+  body.fit #canvas { position: absolute; left: 0; top: 0; max-width: none; visibility: hidden; box-shadow: none; }
   /* (.sized: the game has made its window. SDL takes a canvas that CSS sizes at that moment for a window of that
      size and would render at the screen's CSS size, not at the game's 1280x720: the scaling starts after it.) */
   body.fit.sized #canvas { visibility: visible; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -62,7 +77,7 @@
                    pointer-events: none; text-shadow: 0 0 3px #000, 0 0 3px #000; }
   body.fit #status { margin: 0; min-height: 0; }
   body.fit #download { width: min(70vw, 480px); margin: 2px 0 0; }
-  body.fit #keys { display: none; }
+  body.fit #keys, body.fit #buildMeta { display: none; }
   body.fit #bar { display: none; }
   /* (Two columns, and a scroll bar if the screen is still too low: a landscape phone is about 400 CSS pixels high,
      and one column of every option ran off its top and bottom, 2026-11-28.) */
@@ -70,14 +85,73 @@
                        gap: 6px 18px; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6;
                        padding: 12px 14px; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px);
                        max-height: calc(100dvh - 24px); box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain;
-                       background: rgba(17, 17, 24, 0.94); border: 1px solid #34344a; border-radius: 8px; }
+                       background: rgba(18, 14, 12, 0.96); border: 1px solid #5c462c; border-radius: 2px;
+                       box-shadow: inset 0 0 0 1px rgba(224, 188, 114, 0.14), 0 14px 40px rgba(0, 0, 0, 0.9); }
   body.fit.menu #bar > button { justify-self: stretch; }
   body.fit.menu #resPick { grid-column: 1 / -1; }
+  body.fit.menu #coopButton { grid-column: 1 / -1; border-color: #8c6b39; color: #e2be74; }
   body.fit.menu #menuClose { display: block; grid-column: 1 / -1; }
   body.fit #bar button { padding: 9px 18px; font-size: 15px; }
   body.fit .check { gap: 12px; padding: 7px 6px; font-size: 16px; }
   body.fit .check input { width: 24px; height: 24px; }
   body.fit .pick { justify-content: space-between; gap: 12px; padding: 2px 6px; font-size: 16px; }
+
+  /* ---- Online Co-op modal & room-code overlay (desktop + mobile 3-bar menu) -------------------------------- */
+  .coop-overlay { display: none; position: fixed; inset: 0; z-index: 9; background: rgba(7, 5, 4, 0.78);
+                  align-items: center; justify-content: center; padding: 12px; box-sizing: border-box;
+                  touch-action: auto; -webkit-user-select: text; user-select: text; }
+  .coop-overlay.open { display: flex; }
+  .coop-card { width: min(390px, 100%); max-height: calc(100dvh - 24px); overflow-y: auto; box-sizing: border-box;
+               background: linear-gradient(180deg, #1b1613 0%, #110e0c 100%);
+               border: 1px solid #634c30; border-radius: 2px; padding: 16px 18px;
+               display: flex; flex-direction: column; gap: 12px; color: #ddd4c7;
+               box-shadow: inset 0 0 0 1px rgba(224, 188, 114, 0.14), 0 20px 56px rgba(0, 0, 0, 0.92); }
+  .coop-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px;
+               border-bottom: 1px solid #3a2d1f;
+               font: 700 15px/1.2 Georgia, "Palatino Linotype", "Book Antiqua", serif;
+               letter-spacing: 0.08em; text-transform: uppercase; color: #e2be74; }
+  .coop-head button { font: 600 12px/1.2 "Segoe UI", Tahoma, sans-serif; text-transform: none; letter-spacing: 0; padding: 4px 10px; }
+  .coop-row { display: flex; gap: 6px; align-items: stretch; }
+  .coop-card input[type="text"], .coop-card select { flex: 1; min-width: 0; background: #0a0807; color: #f2eadc;
+    border: 1px solid #4a3926; border-radius: 2px; padding: 8px 10px; font: 14px "Segoe UI", Tahoma, sans-serif;
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.7); }
+  .coop-card input[type="text"]:focus { outline: none; border-color: #c29238; }
+  .coop-code-input { text-transform: uppercase; letter-spacing: 0.16em; text-align: center;
+                     font: 700 16px/1.2 ui-monospace, Consolas, monospace !important; }
+  .coop-card button { padding: 8px 13px; border-radius: 2px; font-size: 13px; font-weight: 600; }
+  .coop-primary { background: linear-gradient(180deg, #c29238 0%, #8d631c 100%); color: #140e08;
+                  border-color: #ddb868; font-weight: 700 !important;
+                  box-shadow: inset 0 1px 0 rgba(255, 240, 195, 0.35), 0 1px 3px rgba(0, 0, 0, 0.6); }
+  .coop-primary:hover:not(:disabled) { background: linear-gradient(180deg, #d3a142 0%, #9d7021 100%); border-color: #edd08c; color: #140e08; }
+  .coop-big-code { font: 700 28px/1.2 ui-monospace, Consolas, monospace; letter-spacing: 0.2em; text-align: center;
+                   color: #edd39c; background: #090706; border: 1px solid #59442a; border-radius: 2px; padding: 12px;
+                   box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.8); }
+  .coop-sub { font-size: 12px; color: #9c9184; line-height: 1.45; }
+  .coop-card details { font-size: 12px; color: #8c8174; border-top: 1px solid #2b2219; padding-top: 8px; }
+  .coop-card details summary { cursor: pointer; padding: 2px 0; }
+  .coop-card details input { margin-top: 6px; width: 100%; box-sizing: border-box; font-size: 12px !important; }
+  #coopButton { border-color: #7d5f32; color: #e2be74; }
+  #coopButton:hover:not(:disabled) { border-color: #b88c44; color: #f5deb0; }
+  #coopBanner { display: none; position: fixed; left: 50%; top: 14px; transform: translateX(-50%); z-index: 5;
+                pointer-events: none; background: rgba(16, 12, 10, 0.94); border: 1px solid #8c6b39; color: #e8ca88;
+                border-radius: 2px; padding: 6px 14px; font: 600 13px/1.3 "Segoe UI", Tahoma, sans-serif;
+                box-shadow: inset 0 0 0 1px rgba(224, 188, 114, 0.12), 0 6px 20px rgba(0, 0, 0, 0.75); max-width: 90vw; text-align: center; }
+  #coopBanner.warn { border-color: #a83a2e; color: #f09c8e; }
+  body.touch #coopBanner { top: calc(env(safe-area-inset-top, 0px) + var(--u) * 11); font-size: 12px; }
+  #coopRejoinPill { display: none; position: fixed; left: 50%; top: 14px; transform: translateX(-50%); z-index: 6;
+                    align-items: center; gap: 10px; background: rgba(18, 14, 11, 0.96); border: 1px solid #b88c44;
+                    color: #e8ca88; border-radius: 2px; padding: 6px 12px; font: 600 13px/1.3 "Segoe UI", Tahoma, sans-serif;
+                    box-shadow: inset 0 0 0 1px rgba(224, 188, 114, 0.14), 0 8px 24px rgba(0, 0, 0, 0.8); max-width: 94vw; }
+  #coopRejoinPill.open { display: flex; }
+  #coopRejoinPill code { font: 700 15px/1 ui-monospace, Consolas, monospace; letter-spacing: 0.12em; color: #fff; }
+  #coopRejoinPill button { padding: 4px 10px; font-size: 12px; border-radius: 2px; }
+  body.touch #coopRejoinPill { top: calc(env(safe-area-inset-top, 0px) + var(--u) * 11); }
+  #coopCatchup { background:
+                   radial-gradient(ellipse at 50% 45%, rgba(12, 9, 8, 0.65) 0%, rgba(7, 5, 4, 0.95) 100%),
+                   url('bg.jpg') center / cover no-repeat,
+                   #0b0908; z-index: 8; }
+  .coop-track { height: 7px; background: #090706; border: 1px solid #59442a; border-radius: 1px; overflow: hidden; }
+  .coop-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #9c6f22, #e6c373); transition: width 0.1s linear; }
 
   /* ---- the pad on a touch screen (body.touch) ---------------------------------------------------------------
      --u: one hundredth of the screen's short side (at most 6 px, so a tablet's pad stays hand-sized). */
@@ -132,6 +206,12 @@
 </style>
 </head>
 <body>
+<div id="coopBanner" role="status" aria-live="polite"></div>
+<div id="coopRejoinPill" role="status">
+  <span>Rejoin:</span><code id="coopRejoinCode">------</code>
+  <button type="button" id="coopRejoinCopyBtn" class="coop-primary">Copy Link</button>
+  <button type="button" id="coopRejoinCancelBtn">Cancel</button>
+</div>
 <div id="stage">
   <canvas id="canvas" width="1280" height="720" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
   <!-- The pad of a touch screen. data-w / data-bit: the CellPadData digital word (2 or 3) and bit of the button.
@@ -178,13 +258,74 @@
       <select id="resSelect" aria-label="Resolution"></select>
       <span id="resStep"><button type="button" id="resPrev" aria-label="Lower resolution">&#9664;</button><span id="resValue"></span><button type="button" id="resNext" aria-label="Higher resolution">&#9654;</button></span>
     </div>
+    <button id="coopButton" type="button">Online Co-op</button>
     <button id="gpuTest" type="button" style="display: none">GPU test (stand still ~2.5 min)</button>
     <button id="fixTest" type="button" style="display: none">Cause test (stand still ~45 s)</button>
-    <button id="clearData" type="button" style="display: none">Delete downloaded data</button>
     <button id="menuClose" type="button">Close</button>
   </div>
-  <div id="keys">Enter START · X cross · C circle · Z square · V triangle · WASD move · arrows d-pad · Q/E L1/R1 · R/T L2/R2 · Space select · F2 60 fps cap (a gamepad works too)</div>
+  <div id="keys">Enter START · X cross · C circle · Z square · V triangle · WASD move · arrows d-pad · Q/E L1/R1 · R/T L2/R2 · Space select (a gamepad works too)</div>
+  <div id="buildMeta">build __DOTD_BUILD_TAG__</div>
 </div>
+<div id="coopModal" class="coop-overlay" role="dialog" aria-label="Online Co-op">
+  <div class="coop-card">
+    <div class="coop-head"><span>Online Co-op (2P)</span><button type="button" id="coopModalClose">Close</button></div>
+    <div id="coopActiveBox" style="display: none">
+      <div class="coop-sub" id="coopActiveText"></div>
+      <div class="coop-row" style="margin-top: 8px">
+        <button type="button" id="coopLeaveBtn" style="flex: 1">Leave Co-op (Solo)</button>
+        <button type="button" id="coopCopyDesyncBtn" style="display: none">Copy Sync Log</button>
+      </div>
+    </div>
+    <div id="coopRejoinBox" style="display: none">
+      <div class="coop-sub">Your partner disconnected — invite them right back into your live session without restarting!</div>
+      <div class="coop-row" style="margin-top: 8px">
+        <button type="button" id="coopRejoinOpenBtn" class="coop-primary" style="flex: 1">Re-open Room (Rejoin here)</button>
+      </div>
+    </div>
+    <div class="coop-row">
+      <button type="button" id="coopHostBtn" class="coop-primary" style="flex: 1">Host Online</button>
+    </div>
+    <div class="coop-row">
+      <input type="text" id="coopJoinInput" class="coop-code-input" maxlength="128" placeholder="ROOM CODE" autocomplete="off" spellcheck="false">
+      <button type="button" id="coopPasteBtn" title="Paste room code or invite link">Paste</button>
+      <button type="button" id="coopJoinBtn">Join</button>
+    </div>
+    <div class="coop-sub">Host plays as Spyro and keeps the save; Guest plays as Cynder. Works across phones, browsers, and desktop!</div>
+    <details id="coopServerDetails">
+      <summary>Room server (optional)</summary>
+      <input type="text" id="coopSignalInput" placeholder="https://spyro-dotd.pages.dev/api/coop">
+    </details>
+  </div>
+</div>
+<div id="coopWait" class="coop-overlay" role="dialog" aria-label="Co-op Room">
+  <div class="coop-card">
+    <div class="coop-head"><span id="coopWaitTitle">Online Co-op</span><button type="button" id="coopWaitCancel">Cancel</button></div>
+    <div id="coopWaitCode" class="coop-big-code" style="display: none">------</div>
+    <div id="coopWaitMsg" class="coop-sub">Connecting…</div>
+    <div id="coopWaitActions" class="coop-row" style="display: none">
+      <button type="button" id="coopCopyLinkBtn" class="coop-primary" style="flex: 1">Copy Invite Link</button>
+      <button type="button" id="coopCopyCodeBtn">Copy Code</button>
+    </div>
+  </div>
+</div>
+<div id="coopDisconnect" class="coop-overlay" role="dialog" aria-label="Player Disconnected">
+  <div class="coop-card">
+    <div class="coop-head"><span id="coopDisconnectTitle">Player 2 Disconnected</span></div>
+    <div id="coopDisconnectMsg" class="coop-sub">Your partner left the co-op session.</div>
+    <div class="coop-row">
+      <button type="button" id="coopDisconnectPrimary" class="coop-primary" style="flex: 1">Continue Solo</button>
+      <button type="button" id="coopDisconnectSecondary">Re-open Room</button>
+    </div>
+  </div>
+</div>
+<div id="coopCatchup" class="coop-overlay" role="dialog" aria-label="Rejoining Co-op">
+  <div class="coop-card">
+    <div class="coop-head"><span>Rejoining Co-op Session</span></div>
+    <div class="coop-track"><div id="coopCatchupBar" class="coop-fill"></div></div>
+    <div id="coopCatchupMsg" class="coop-sub">Catching up to Host… 0%</div>
+  </div>
+</div>
+<script src="coop_webrtc.js"></script>
 <script>
 'use strict';
 const statusEl = document.getElementById('status');
@@ -319,8 +460,19 @@ setInterval(() => {
 // ?touch and ?diag are the page's own.
 const gameArgs = [];
 const gameEnv = {};
+// Clean invite link shortcuts: ?host=1, ?join=K7M9XP, ?sig=https://...
+const coopHostMode = pageParams.has('host') || pageParams.has('coop-host-room');
+const coopJoinCode = (pageParams.get('join') || pageParams.get('coop-join-room') || '').trim().toUpperCase();
+const coopInUrl = coopHostMode || coopJoinCode !== '';
+const coopSigParam = (pageParams.get('sig') || pageParams.get('coop-signal') || '').trim();
+if (coopSigParam) { try { localStorage.setItem('dotdCoopSignal', coopSigParam); } catch {} }
+function coopSignalUrl() {
+  if (coopSigParam) return coopSigParam;
+  try { const s = localStorage.getItem('dotdCoopSignal'); if (s) return s; } catch {}
+  return location.origin + '/api/coop';
+}
 for (const [key, value] of pageParams) {
-  if (key === 'touch' || key === 'diag') continue;
+  if (key === 'touch' || key === 'diag' || key === 'host' || key === 'join' || key === 'sig') continue;
   if (key.startsWith('DOTD_')) {
     gameEnv[key] = value;
     continue;
@@ -328,7 +480,11 @@ for (const [key, value] of pageParams) {
   gameArgs.push('--' + key);
   if (value !== '') gameArgs.push(value);
 }
-if (!pageParams.has('fps') && storedFps() !== '60') gameArgs.push('--fps', '0');  // no cap unless it was ticked
+if (coopHostMode && !pageParams.has('coop-host-room')) gameArgs.push('--coop-host-room');
+if (coopHostMode && !pageParams.has('coop-fps')) gameArgs.push('--coop-fps', 'auto120');
+if (coopJoinCode && !pageParams.has('coop-join-room')) gameArgs.push('--coop-join-room', coopJoinCode);
+if (coopInUrl && !pageParams.has('coop-signal')) gameArgs.push('--coop-signal', coopSignalUrl());
+if (!coopInUrl && !pageParams.has('fps') && storedFps() !== '60') gameArgs.push('--fps', '0');  // no cap unless it was ticked
 
 // ---- the resolution --------------------------------------------------------------------------------------------
 // The game's pixels and the canvas's (the game's --resolution), from a list of 16:9 sizes (or of the wide screen's
@@ -392,7 +548,7 @@ const screenIsWide = screenAspect() > (16 / 9) * 1.01;
 // At first the screen's shape; on a touch screen the game waits for the first tap and takes the shape of the page in
 // full screen instead (waitForPlayArea, below): a phone keeps its camera cutout out of the page (the user's 3200x1440
 // phone gave the page about 3062x1440: the screen's 20:9 picture then had bars above and below, 2026-11-28).
-const wideAllowed = !resolutionFromAddress && wideWanted && screenIsWide;
+const wideAllowed = !coopInUrl && !resolutionFromAddress && wideWanted && screenIsWide;
 function gameWidthFor(aspect) {
   return wideAllowed && aspect > (16 / 9) * 1.01 ? 4 * Math.round(720 * Math.min(aspect, WIDE_MAX) / 4) : 1280;
 }
@@ -545,8 +701,9 @@ function fitCanvas() {
     canvas.style.removeProperty('width');
     return;
   }
-  const room = document.getElementById('stage').clientWidth;
-  const below = Math.max(0, document.getElementById('keys').getBoundingClientRect().bottom - canvas.getBoundingClientRect().bottom);
+  const room = document.getElementById('stage').clientWidth - 24;
+  const lastBelow = document.getElementById('buildMeta') || document.getElementById('keys');
+  const below = Math.max(0, lastBelow.getBoundingClientRect().bottom - canvas.getBoundingClientRect().bottom);
   const tall = (innerHeight - 24 - below) * aspect;
   const width = Math.max(Math.min(1280, room), Math.min(canvas.width / (window.devicePixelRatio || 1), room, tall));
   canvas.style.width = Math.floor(width) + 'px';
@@ -650,11 +807,17 @@ if (touchMode) {
   // Full screen is the default here (wantFullscreen): a tap that finds the page out of it asks for it.
   const askFullscreen = (e) => {
     if (e.type === 'pointerup' && e.pointerType !== 'touch') return;
+    if (e.target && e.target.closest && e.target.closest('#coopModal, #coopWait, #coopDisconnect, #coopRejoinPill, #coopCatchup')) return;
     if (wantFullscreen && !isFullscreen()) enterFullscreen();
   };
   window.addEventListener('pointerup', askFullscreen, true);
   window.addEventListener('touchend', askFullscreen, true);
-  for (const type of ['contextmenu', 'gesturestart', 'dblclick']) document.addEventListener(type, (e) => e.preventDefault());
+  for (const type of ['contextmenu', 'gesturestart', 'dblclick']) {
+    document.addEventListener(type, (e) => {
+      if (e.target && e.target.closest && e.target.closest('#coopModal, #coopWait, #coopDisconnect, #coopRejoinPill, #coopCatchup')) return;
+      e.preventDefault();
+    });
+  }
   const releaseAll = () => {
     Object.assign(pad, {w2: 0, w3: 0, lx: 128, ly: 128, rx: 128, ry: 128});
     for (const el of document.querySelectorAll('#touch .on')) el.classList.remove('on');
@@ -1117,6 +1280,7 @@ function showDownload(message) {
   if (items.length === 0) {
     el.style.display = 'none';
     document.getElementById('downloadText').textContent = '';
+    if (typeof updateLocalCoopDownload === 'function') updateLocalCoopDownload(false, 0);
     return;
   }
   let got = 0, total = 0, waiting = false;
@@ -1127,6 +1291,8 @@ function showDownload(message) {
     waiting = waiting || item.priority <= 1;
     names.push(item.path.split('/').pop());
   }
+  const pct = total ? Math.round(100 * got / total) : 0;
+  if (typeof updateLocalCoopDownload === 'function') updateLocalCoopDownload(waiting, pct);
   el.style.display = 'block';
   el.className = waiting ? 'waiting' : '';
   document.getElementById('downloadBar').style.width = (total ? 100 * got / total : 0).toFixed(1) + '%';
@@ -1156,13 +1322,6 @@ async function startDownloadMode() {
   new BroadcastChannel('dotd-pack').postMessage({type: 'reset'});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   packWorker = new Worker('pack-worker.js');
-  const clear = document.getElementById('clearData');
-  if (!touchMode) clear.style.display = '';  // (not in a phone's menu: too easy to hit with a thumb)
-  clear.onclick = () => {  // the store emptied, then the page again from nothing
-    if (!confirm('Delete the game data this browser has downloaded? It is downloaded again when needed.')) return;
-    new BroadcastChannel('dotd-pack').onmessage = (event) => { if (event.data.type === 'cleared') location.reload(); };
-    packWorker.postMessage({type: 'clear'});
-  };
   const booted = new Promise((resolve, reject) => {
     packWorker.onmessage = (event) => {
       const message = event.data;
@@ -1184,8 +1343,8 @@ var Module = {
   canvas: document.getElementById('canvas'),
   dotdUsrdirUrl: 'usrdir/',   // where serve.py serves the game's USRDIR (platform/web/hostfs_web.cpp)
   dotdManifest: '',           // its listing, fetched below before main() runs
-  print: (text) => { console.log(text); addLog(text); },
-  printErr: (text) => { console.log(text); addLog(text); },
+  print: (text) => { console.log(text); addLog(text); checkCoopLogDisconnect(text); },
+  printErr: (text) => { console.log(text); addLog(text); checkCoopLogDisconnect(text); },
   onAbort: (what) => setStatus('The game stopped: ' + what, true),
   // platform/web/hostfs_web.cpp: a game file was answered with 4xx; the game makes no more requests.
   onGameFilesGone: (url, status) => {
@@ -1227,7 +1386,395 @@ var Module = {
 };
 window.addEventListener('error', (e) => { addLog('page error: ' + e.message); });
 
+let coopDisconnectedShown = false;
+let coopIntentionalLeave = false;
+let coopSessionLive = false;
+let coopLocalDownloading = false;
+let coopLocalDownloadPct = 0;
+let coopPeerStatus = { altTab: false, downloading: false, pct: 0 };
+let coopPauseKind = 0;  // 0 = running, 1 = waiting input, 2 = waiting load barrier
+let coopPauseMs = 0;
+let coopDesyncBanner = '';
+const coopDesyncLogs = [];
+const coopPartnerLabel = coopHostMode ? 'Player 2' : 'Player 1';
+
+function broadcastLocalCoopStatus() {
+  if (!coopInUrl || !window.__dotdWebRtc || !window.__dotdWebRtc.sendStatus) return;
+  window.__dotdWebRtc.sendStatus(document.hidden, coopLocalDownloading, coopLocalDownloadPct);
+}
+function renderCoopBanner() {
+  const el = document.getElementById('coopBanner');
+  if (!el) return;
+  if (!coopInUrl || !coopSessionLive || coopDisconnectedShown) {
+    el.style.display = 'none';
+    return;
+  }
+  let text = '';
+  let warn = false;
+  if (coopPeerStatus.altTab) {
+    text = coopPartnerLabel + ' tabbed out — waiting for them to return…';
+  } else if (coopPeerStatus.downloading) {
+    text = coopPartnerLabel + ' is downloading game files' + (coopPeerStatus.pct > 0 ? (' (' + coopPeerStatus.pct + '%)') : '') + '…';
+  } else if (coopLocalDownloading) {
+    text = 'Downloading game files' + (coopLocalDownloadPct > 0 ? (' (' + coopLocalDownloadPct + '%)') : '') + ' — ' + coopPartnerLabel + ' is waiting…';
+  } else if (coopPauseKind === 3) {
+    const secs = Math.floor(coopPauseMs / 1000);
+    text = coopPartnerLabel + ' is rejoining — catching up to your spot…' + (secs >= 2 ? (' (' + secs + 's)') : '');
+  } else if (coopPauseKind === 2 && coopPauseMs >= 350) {
+    const secs = Math.floor(coopPauseMs / 1000);
+    text = 'Waiting for ' + coopPartnerLabel + ' to finish loading…' + (secs >= 2 ? (' (' + secs + 's)') : '');
+  } else if (coopPauseKind === 1 && coopPauseMs >= 600) {
+    const secs = Math.floor(coopPauseMs / 1000);
+    text = 'Paused — waiting for ' + coopPartnerLabel + '…' + (secs >= 2 ? (' (' + secs + 's)') : '');
+  } else if (coopDesyncBanner) {
+    text = coopDesyncBanner;
+    warn = true;
+  }
+  el.classList.toggle('warn', warn);
+  if (text) {
+    el.textContent = text;
+    el.style.display = 'block';
+  } else {
+    el.style.display = 'none';
+  }
+}
+function updateLocalCoopDownload(waiting, pct) {
+  const changed = (coopLocalDownloading !== !!waiting) || (waiting && Math.abs(pct - coopLocalDownloadPct) >= 5);
+  coopLocalDownloading = !!waiting;
+  coopLocalDownloadPct = pct || 0;
+  if (changed) broadcastLocalCoopStatus();
+  renderCoopBanner();
+}
+window.__dotdCoopPauseState = (kind, waitMs) => {
+  coopPauseKind = kind;
+  coopPauseMs = waitMs;
+  renderCoopBanner();
+};
+window.__dotdCoopCatchupProgress = (current, target) => {
+  const el = document.getElementById('coopCatchup');
+  const bar = document.getElementById('coopCatchupBar');
+  const msg = document.getElementById('coopCatchupMsg');
+  if (!el) return;
+  if (target > 0 && current < target) {
+    document.getElementById('coopWait').classList.remove('open');
+    const pct = Math.min(99, Math.floor((100 * current) / target));
+    if (bar) bar.style.width = pct + '%';
+    if (msg) msg.textContent = 'Catching up to Host… ' + pct + '%';
+    el.classList.add('open');
+  } else {
+    if (bar) bar.style.width = '100%';
+    if (msg) msg.textContent = 'Synced! Joining live…';
+    el.classList.remove('open');
+    Module.canvas.focus();
+  }
+};
+let coopRejoinPending = false;
+async function startHostReopenRoom() {
+  if (coopRejoinPending || !window.__dotdWebRtc) return;
+  if (!(typeof Module !== 'undefined' && Module._dotd_web_coop_can_rejoin && Module._dotd_web_coop_can_rejoin())) {
+    // Fallback: fresh reload if not in rejoin-capable solo-after-coop state.
+    coopIntentionalLeave = true;
+    const u = new URL(location.href);
+    u.search = '';
+    u.searchParams.set('host', '1');
+    const sig = coopSignalUrl();
+    if (sig && sig !== location.origin + '/api/coop') u.searchParams.set('sig', sig);
+    location.href = u.toString();
+    return;
+  }
+  coopRejoinPending = true;
+  document.getElementById('coopDisconnect').classList.remove('open');
+  document.getElementById('coopModal').classList.remove('open');
+  const pill = document.getElementById('coopRejoinPill');
+  const codeEl = document.getElementById('coopRejoinCode');
+  const copyBtn = document.getElementById('coopRejoinCopyBtn');
+  const cancelBtn = document.getElementById('coopRejoinCancelBtn');
+  codeEl.textContent = '……';
+  pill.classList.add('open');
+  let cancelled = false;
+  cancelBtn.onclick = () => {
+    cancelled = true;
+    coopRejoinPending = false;
+    pill.classList.remove('open');
+    if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+    if (Module._dotd_web_coop_cancel_rejoin) Module._dotd_web_coop_cancel_rejoin();
+    Module.canvas.focus();
+  };
+  try {
+    const sigUrl = coopSignalUrl();
+    await window.__dotdWebRtc.connectHost(sigUrl, '', null, (code) => {
+      codeEl.textContent = code;
+      const inv = new URL(location.origin + location.pathname);
+      inv.searchParams.set('join', code);
+      if (sigUrl !== location.origin + '/api/coop') inv.searchParams.set('sig', sigUrl);
+      const link = inv.toString();
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(link);
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => { copyBtn.textContent = 'Copy Link'; }, 1500);
+        } catch {}
+      };
+      try { navigator.clipboard.writeText(link); } catch {}
+    });
+    if (cancelled) return;
+    pill.classList.remove('open');
+    coopRejoinPending = false;
+    const probe = window.__dotdWebRtc.measureRtt ? await window.__dotdWebRtc.measureRtt() : { rttMs: null, delay: 4 };
+    addLog('coop: rejoin P2P ping ' + (probe.rttMs !== null ? (probe.rttMs + ' ms') : 'n/a') + ' -> delay ' + probe.delay);
+    coopDisconnectedShown = false;
+    coopSessionLive = true;
+    coopPeerStatus = { altTab: false, downloading: false, pct: 0 };
+    if (Module._dotd_web_coop_begin_rejoin_host) {
+      Module._dotd_web_coop_begin_rejoin_host(probe.delay);
+    }
+    document.getElementById('coopButton').textContent = 'Online Co-op (Host)';
+    document.getElementById('coopRejoinBox').style.display = 'none';
+    renderCoopBanner();
+  } catch (e) {
+    coopRejoinPending = false;
+    pill.classList.remove('open');
+    if (!cancelled) addLog('coop: re-open room failed: ' + e.message);
+  }
+}
+if (coopInUrl) {
+  document.addEventListener('visibilitychange', () => {
+    broadcastLocalCoopStatus();
+    renderCoopBanner();
+  });
+  setInterval(() => {
+    if (coopSessionLive && (document.hidden || coopLocalDownloading)) broadcastLocalCoopStatus();
+  }, 1500);
+}
+function showCoopDisconnect() {
+  if (!coopInUrl || coopDisconnectedShown || coopIntentionalLeave) return;
+  coopDisconnectedShown = true;
+  renderCoopBanner();
+  const el = document.getElementById('coopDisconnect');
+  const title = document.getElementById('coopDisconnectTitle');
+  const msg = document.getElementById('coopDisconnectMsg');
+  const primary = document.getElementById('coopDisconnectPrimary');
+  const secondary = document.getElementById('coopDisconnectSecondary');
+  document.getElementById('coopWait').classList.remove('open');
+  document.getElementById('coopModal').classList.remove('open');
+  document.body.classList.remove('menu');
+  if (coopHostMode) {
+    title.textContent = 'Player 2 Disconnected';
+    const canRejoin = typeof Module !== 'undefined' && Module._dotd_web_coop_can_rejoin && Module._dotd_web_coop_can_rejoin();
+    msg.textContent = canRejoin
+      ? 'Player 2 left the session. You can continue playing solo right here (Cynder is now AI), or re-open the room anytime so they can rejoin right where you are!'
+      : 'Player 2 left the co-op session. You can continue playing solo right here (Cynder is now AI-controlled), or host a new room.';
+    primary.textContent = 'Continue Solo';
+    primary.onclick = () => {
+      el.classList.remove('open');
+      document.getElementById('coopButton').textContent = canRejoin ? 'Online Co-op (Rejoin)' : 'Online Co-op';
+      document.getElementById('coopActiveBox').style.display = 'none';
+      if (canRejoin) document.getElementById('coopRejoinBox').style.display = 'block';
+      Module.canvas.focus();
+    };
+    secondary.textContent = canRejoin ? 'Re-open Room' : 'Host New Room';
+    secondary.onclick = () => { startHostReopenRoom(); };
+  } else {
+    title.textContent = 'Player 1 Disconnected';
+    msg.textContent = 'The host left or ended the co-op session.';
+    primary.textContent = 'Play Solo';
+    primary.onclick = () => {
+      coopIntentionalLeave = true;
+      if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+      location.href = location.pathname;
+    };
+    secondary.textContent = 'Join Another Room';
+    secondary.onclick = () => {
+      el.classList.remove('open');
+      document.getElementById('coopModal').classList.add('open');
+    };
+  }
+  el.classList.add('open');
+}
+function checkCoopLogDisconnect(text) {
+  if (!coopInUrl || typeof text !== 'string' || !text.includes('coop:')) return;
+  const wait = document.getElementById('coopWait');
+  const waitMsg = document.getElementById('coopWaitMsg');
+  if (text.includes('web Host ready') || text.includes('web Guest DataChannel open')) {
+    if (wait && wait.classList.contains('open') && waitMsg) waitMsg.textContent = 'Connected! Waiting for partner\'s browser to finish loading…';
+  } else if (text.includes('syncing saves')) {
+    if (wait && wait.classList.contains('open') && waitMsg) waitMsg.textContent = 'Syncing save data with partner…';
+  } else if (text.includes('web session CATCHUP')) {
+    if (wait) wait.classList.remove('open');
+    setStatus('');
+  } else if (text.includes('web session LIVE')) {
+    coopSessionLive = true;
+    document.getElementById('coopCatchup').classList.remove('open');
+    if (wait) wait.classList.remove('open');
+    setStatus('');
+    broadcastLocalCoopStatus();
+    renderCoopBanner();
+  } else if (text.includes('Version mismatch') || text.includes('build mismatch')) {
+    if (wait && waitMsg) {
+      wait.classList.add('open');
+      waitMsg.textContent = 'Version mismatch — both players need to refresh the page (hard reload) so you are on the same update.';
+    }
+    setStatus('Co-op version mismatch — refresh both pages.', true);
+    return;
+  } else if (text.includes('DESYNC DETECTED') || text.includes('DESYNC DIFF')) {
+    if (coopDesyncLogs.length < 10) coopDesyncLogs.push(text.trim());
+    if (text.includes('DESYNC DIFF')) {
+      const m = /DESYNC DIFF @ (F\d+)\s*\|\s*(RNG:\S+\s+HEROES:\S+\s+WORLD:\S+)/.exec(text);
+      if (!coopDesyncBanner || coopDesyncBanner.startsWith('Out of sync @')) {
+        coopDesyncBanner = m ? ('Out of sync ' + m[1] + ' (' + m[2] + ')') : 'Out of sync detected';
+      }
+    } else if (!coopDesyncBanner) {
+      const m = /frame (\d+)/.exec(text);
+      coopDesyncBanner = 'Out of sync @ F' + (m ? m[1] : '?');
+    }
+    const copyBtn = document.getElementById('coopCopyDesyncBtn');
+    if (copyBtn) {
+      copyBtn.style.display = '';
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(coopDesyncLogs.join('\n'));
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => { copyBtn.textContent = 'Copy Sync Log'; }, 1500);
+        } catch {}
+      };
+    }
+    renderCoopBanner();
+  } else if (text.includes('web handshake failed')) {
+    if (wait && waitMsg) {
+      wait.classList.add('open');
+      waitMsg.textContent = text.replace(/^.*coop:\s*/i, '');
+    }
+    setStatus(text.replace(/^.*coop:\s*/i, ''), true);
+    return;
+  }
+  if (coopDisconnectedShown) return;
+  if (text.includes('Partner disconnected') ||
+      text.includes('Host disconnected') ||
+      text.includes('Partner timed out') ||
+      text.includes('load barrier timed out') ||
+      text.includes('partner sent GOODBYE')) {
+    showCoopDisconnect();
+  }
+}
+
 (async () => {
+  // ---- Online Co-op modal & invite link UI (works on desktop #bar and mobile 3-bar menu) ----
+  const coopModal = document.getElementById('coopModal');
+  const coopWait = document.getElementById('coopWait');
+  const coopSignalInput = document.getElementById('coopSignalInput');
+  const coopJoinInput = document.getElementById('coopJoinInput');
+  const coopButton = document.getElementById('coopButton');
+  coopSignalInput.value = coopSignalUrl();
+  if (window.__dotdWebRtc && window.__dotdWebRtc.setDisconnectHandler) {
+    window.__dotdWebRtc.setDisconnectHandler(() => showCoopDisconnect());
+  }
+  if (window.__dotdWebRtc && window.__dotdWebRtc.setPeerStatusHandler) {
+    window.__dotdWebRtc.setPeerStatusHandler((st) => {
+      coopPeerStatus = st;
+      renderCoopBanner();
+    });
+  }
+  if (coopInUrl) {
+    document.getElementById('coopActiveBox').style.display = 'block';
+    document.getElementById('coopActiveText').textContent = coopHostMode
+      ? 'Currently hosting Online Co-op.'
+      : ('Currently joined room ' + coopJoinCode + '.');
+    coopButton.textContent = coopHostMode ? 'Online Co-op (Host)' : ('Online Co-op (' + coopJoinCode + ')');
+    document.getElementById('fpsToggle').disabled = true;
+    document.getElementById('widePick').style.display = 'none';
+  }
+  coopButton.onclick = () => {
+    document.body.classList.remove('menu');
+    coopModal.classList.add('open');
+    if (!touchMode) setTimeout(() => coopJoinInput.focus(), 0);
+  };
+  function closeCoopModal() {
+    coopModal.classList.remove('open');
+    if (typeof Module !== 'undefined' && Module.canvas) Module.canvas.focus();
+  }
+  document.getElementById('coopModalClose').onclick = closeCoopModal;
+  coopModal.addEventListener('click', (e) => { if (e.target === coopModal) closeCoopModal(); });
+  // Keep SDL3's window keydown/keyup/keypress handlers from intercepting Ctrl+V, typing, and Backspace inside modals.
+  for (const overlay of document.querySelectorAll('.coop-overlay')) {
+    for (const evType of ['keydown', 'keyup', 'keypress']) {
+      overlay.addEventListener(evType, (e) => {
+        if (e.type === 'keydown' && e.key === 'Escape' && overlay === coopModal) {
+          closeCoopModal();
+        }
+        e.stopPropagation();
+      });
+    }
+  }
+  // Hide unstamped build placeholder when serving raw dotd/web/index.html directly.
+  const buildMetaEl = document.getElementById('buildMeta');
+  if (buildMetaEl && !/\b[0-9a-f]{8}\b/i.test(buildMetaEl.textContent)) buildMetaEl.style.display = 'none';
+  function extractRoomCode(raw) {
+    const text = String(raw || '').trim();
+    const urlMatch = /[?&](?:join|coop-join-room)=([A-Za-z0-9]{4,12})/i.exec(text);
+    if (urlMatch) return urlMatch[1].toUpperCase();
+    const labelMatch = /(?:room\s*code|code)\s*[:=#-]?\s*([A-Za-z0-9]{4,12})/i.exec(text);
+    if (labelMatch) return labelMatch[1].toUpperCase();
+    return text.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  }
+  coopJoinInput.addEventListener('paste', (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData('text');
+    if (pasted) {
+      e.preventDefault();
+      coopJoinInput.value = extractRoomCode(pasted);
+    }
+  });
+  document.getElementById('coopPasteBtn').onclick = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      const code = extractRoomCode(text);
+      if (code) coopJoinInput.value = code;
+      coopJoinInput.focus();
+    } catch {
+      coopJoinInput.focus();
+    }
+  };
+  document.getElementById('coopLeaveBtn').onclick = () => {
+    coopIntentionalLeave = true;
+    if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+    location.href = location.pathname;
+  };
+  function saveCoopSignal() {
+    const v = coopSignalInput.value.trim();
+    if (v) { try { localStorage.setItem('dotdCoopSignal', v); } catch {} }
+    return v || coopSignalUrl();
+  }
+  document.getElementById('coopRejoinOpenBtn').onclick = () => { startHostReopenRoom(); };
+  document.getElementById('coopHostBtn').onclick = () => {
+    coopIntentionalLeave = true;
+    if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+    const sig = saveCoopSignal();
+    const u = new URL(location.href);
+    u.search = '';
+    u.searchParams.set('host', '1');
+    if (sig && sig !== location.origin + '/api/coop') u.searchParams.set('sig', sig);
+    location.href = u.toString();
+  };
+  function goJoinRoom() {
+    const code = extractRoomCode(coopJoinInput.value);
+    if (code.length < 4) { coopJoinInput.focus(); return; }
+    coopJoinInput.value = code;
+    coopIntentionalLeave = true;
+    if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+    const sig = saveCoopSignal();
+    const u = new URL(location.href);
+    u.search = '';
+    u.searchParams.set('join', code);
+    if (sig && sig !== location.origin + '/api/coop') u.searchParams.set('sig', sig);
+    location.href = u.toString();
+  }
+  document.getElementById('coopJoinBtn').onclick = goJoinRoom;
+  coopJoinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') goJoinRoom(); });
+  document.getElementById('coopWaitCancel').onclick = () => {
+    coopIntentionalLeave = true;
+    if (window.__dotdWebRtc) window.__dotdWebRtc.close();
+    location.href = location.pathname;
+  };
+
   if (!self.crossOriginIsolated) {
     setStatus('This page must be opened through serve.py (it needs a cross-origin isolated page for the game\'s threads).', true);
     return;
@@ -1243,6 +1790,53 @@ window.addEventListener('error', (e) => { addLog('page error: ' + e.message); })
     }
   } catch (e) {
     setStatus('No game files: start serve.py with --usrdir PATH (your PS3_GAME/USRDIR). ' + e, true);
+    return;
+  }
+
+  try {
+    if (window.__dotdWebRtc && coopInUrl) {
+      const sigUrl = coopSignalUrl();
+      coopWait.classList.add('open');
+      const waitMsg = document.getElementById('coopWaitMsg');
+      const waitCode = document.getElementById('coopWaitCode');
+      const waitActions = document.getElementById('coopWaitActions');
+      const showWait = (m) => { waitMsg.textContent = m; setStatus(m); };
+      if (coopHostMode) {
+        document.getElementById('coopWaitTitle').textContent = 'Hosting Online Co-op';
+        await window.__dotdWebRtc.connectHost(sigUrl, pageParams.get('coop-room') || '', showWait, (code) => {
+          waitCode.textContent = code;
+          waitCode.style.display = 'block';
+          waitActions.style.display = 'flex';
+          const inv = new URL(location.origin + location.pathname);
+          inv.searchParams.set('join', code);
+          if (sigUrl !== location.origin + '/api/coop') inv.searchParams.set('sig', sigUrl);
+          const link = inv.toString();
+          document.getElementById('coopCopyLinkBtn').onclick = async () => {
+            try { await navigator.clipboard.writeText(link); showWait('Invite link copied! Share with your partner…'); } catch {}
+          };
+          document.getElementById('coopCopyCodeBtn').onclick = async () => {
+            try { await navigator.clipboard.writeText(code); showWait('Room code ' + code + ' copied!'); } catch {}
+          };
+          try { navigator.clipboard.writeText(link); } catch {}
+        });
+      } else if (coopJoinCode) {
+        document.getElementById('coopWaitTitle').textContent = 'Joining Room ' + coopJoinCode;
+        await window.__dotdWebRtc.connectGuest(sigUrl, coopJoinCode, showWait);
+      }
+      waitCode.style.display = 'none';
+      waitActions.style.display = 'none';
+      document.getElementById('coopWaitTitle').textContent = 'Starting Online Co-op';
+      if (coopHostMode && !pageParams.has('coop-delay') && window.__dotdWebRtc.measureRtt) {
+        showWait('Connected! Measuring ping…');
+        const probe = await window.__dotdWebRtc.measureRtt();
+        gameArgs.push('--coop-delay', String(probe.delay));
+        addLog('coop: measured P2P ping ' + (probe.rttMs !== null ? (probe.rttMs + ' ms') : 'n/a') + ' -> delay ' + probe.delay + ' frames');
+      }
+      showWait('Connected! Loading game engine…');
+    }
+  } catch (e) {
+    document.getElementById('coopWaitMsg').textContent = 'Connection failed: ' + e.message + ' (check Room server URL in Online Co-op)';
+    setStatus('Co-op WebRTC connection failed: ' + e.message, true);
     return;
   }
   setStatus('Starting…');

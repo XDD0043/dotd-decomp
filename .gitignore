@@ -53,8 +53,13 @@ compile_commands.json
 /thirdparty/ffmpeg/
 /thirdparty/.fetched/
 /thirdparty/zstd/
+/thirdparty/astc-encoder/
+/thirdparty/libdatachannel/
+/thirdparty/mbedtls/
 # Local Emscripten SDK for the web build (tools/build_wasm.bat).
 /toolchain/
+# Local Cloudflare Wrangler cache/state.
+.wrangler/
 
 # Local settings, caches and editor files
 dotd.ini

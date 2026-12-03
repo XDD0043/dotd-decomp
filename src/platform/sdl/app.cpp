@@ -15,6 +15,7 @@
 #include "platform/frame_loop.h"
 #include "platform/gfx/device.h"
 #include "platform/log.h"
+#include "platform/net/coop_session.h"
 #include "platform/sdl/freecam.h"
 
 namespace dotd::platform {
@@ -542,10 +543,8 @@ void PumpEvents() {
             break;
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
-            freecam::OnKey(static_cast<int>(e.key.scancode), e.type == SDL_EVENT_KEY_DOWN);
-            // F2: the frame rate between 60 and no cap (--fps 0), while the game runs.
-            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F2) {
-                SetFps(GetConfig().fps == 60 ? 0 : 60);
+            if (!coop::IsActive()) {
+                freecam::OnKey(static_cast<int>(e.key.scancode), e.type == SDL_EVENT_KEY_DOWN);
             }
 #ifndef __EMSCRIPTEN__
             if (e.type == SDL_EVENT_KEY_DOWN) OnFullscreenKey(e.key);  // F11 / Alt+Enter, Shift+F11
@@ -573,6 +572,7 @@ constexpr long kStatsWarmup = 60;
 long g_presented = 0;
 Uint64 g_statsStart = 0, g_lastPresent = 0, g_minInterval = ~0ull, g_maxInterval = 0;
 long g_late = 0;
+uint64_t g_lastPaceWaitUs = 0;
 
 void RecordFrame() {
     const Uint64 now = SDL_GetTicksNS();
@@ -603,8 +603,16 @@ void UpdateTitleFps() {
 #ifndef __EMSCRIPTEN__
     char title[256];
     const char* aa = gfx::AntialiasingName();  // (F3 / Shift+F3: shown while not off)
-    std::snprintf(title, sizeof(title), "%s | FPS: %.2f | %.2f ms%s%s", g_baseTitle.c_str(), fps, 1000.0 / fps,
-                  std::strcmp(aa, "off") != 0 ? " | " : "", std::strcmp(aa, "off") != 0 ? aa : "");
+    int p1Fps = 0, p2Fps = 0, rttMs = 0;
+    if (coop::GetPlayerFps(&p1Fps, &p2Fps, &rttMs)) {
+        const int hz = coop::CurrentHz();
+        std::snprintf(title, sizeof(title), "%s | FPS: %d/%d (%dHz) | Ping: %d ms%s%s", g_baseTitle.c_str(), p1Fps,
+                      p2Fps, hz, rttMs, std::strcmp(aa, "off") != 0 ? " | " : "",
+                      std::strcmp(aa, "off") != 0 ? aa : "");
+    } else {
+        std::snprintf(title, sizeof(title), "%s | FPS: %.2f | %.2f ms%s%s", g_baseTitle.c_str(), fps, 1000.0 / fps,
+                      std::strcmp(aa, "off") != 0 ? " | " : "", std::strcmp(aa, "off") != 0 ? aa : "");
+    }
     SDL_SetWindowTitle(g_window, title);
 #endif
     s_windowStart = now;
@@ -614,8 +622,10 @@ void UpdateTitleFps() {
 
 void SwapWindow() {
     SDL_GL_SwapWindow(g_window);
+    const Uint64 paceStart = SDL_GetTicksNS();
     if (g_paceMode == kTimer) WaitForSlot();
     if (g_paceMode == kVsync) CheckVsync();
+    g_lastPaceWaitUs = (SDL_GetTicksNS() - paceStart) / 1000ull;
     RecordFrame();
     UpdateTitleFps();
     PumpEvents();
@@ -624,6 +634,8 @@ void SwapWindow() {
     if (s_lastFreecam != 0) freecam::Update(static_cast<float>(now - s_lastFreecam) * 1e-9f);
     s_lastFreecam = now;
 }
+
+uint64_t LastPaceWaitUs() { return g_lastPaceWaitUs; }
 
 void LogFrameStats() {
     if (g_presented <= kStatsWarmup) {

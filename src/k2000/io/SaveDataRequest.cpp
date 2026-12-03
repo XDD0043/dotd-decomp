@@ -30,6 +30,7 @@ CKMemcardRequestQueue::CKMemcardRequestQueue()
 #include "k2000/misc/Engine.h"
 #include "k2000/system/LwMutex.h"
 #include "platform/cell/savedata.h"
+#include "platform/net/coop_session.h"
 
 // 0x0002b2d0 SaveDataRequest_Execute. The platform marks around it (platform/cell/savedata.h, reproducible runs) are not
 // in the original.
@@ -68,8 +69,25 @@ CKMemcardRequestQueue::~CKMemcardRequestQueue() {
     m_unkD0 = 1;
 }
 
+namespace {
+bool g_pendingCoopSaveBarrier = false;
+}
+
 // 0x0002b370 SaveDataRequest_CheckDone
 uint8_t SaveDataRequest::CheckDone() {
+    if (dotd::platform::coop::IsActive()) {
+        LwMutex_Lock(&m_mutex);
+        const int32_t state = m_state;
+        LwMutex_Unlock(&m_mutex);
+        if (state == kQueued || state == kRunning) {
+            uint8_t ignored = 0;
+            Wait(&ignored);
+        }
+        if (g_pendingCoopSaveBarrier) {
+            g_pendingCoopSaveBarrier = false;
+            dotd::platform::coop::OnDeterministicRequestCompleted();
+        }
+    }
     uint8_t succeeded = 0;
     IsFinished(&succeeded);
     return succeeded;
@@ -79,6 +97,7 @@ uint8_t SaveDataRequest::CheckDone() {
 void SaveDataRequest::Post(int32_t kind) {
     Reset();
     m_kind = kind;
+    if (dotd::platform::coop::IsActive()) g_pendingCoopSaveBarrier = true;
     dotd::platform::SaveDataRequestPosted();  // platform (reproducible runs), not in the original
     g_pEngine->m_gameLoop->m_memcardQueue.Enqueue(this);
 }

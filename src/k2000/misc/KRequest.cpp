@@ -45,6 +45,7 @@
 //   [ ] 0x58d20  sys_ppu_thread_yield  [platform]  (the syscall sys_ppu_thread_yield: platform/cell/sys_thread)
 //   [x] 0x58d40  Sys_UsleepMs_maybe
 #include "k2000/misc/KRequest.h"
+#include "platform/net/coop_session.h"
 
 #include "k2000/core/Stub.h"
 #include "k2000/memory/Mem.h"
@@ -72,9 +73,18 @@ void BroadcastRequestDone() {
 // Platform (keCThreadPool::SetWaitOnPoll): the requests enqueued on a pool whose polls wait in reproducible runs.
 std::mutex g_waitOnPollMutex;
 std::set<const KRequest*> g_waitOnPoll;
+std::set<const KRequest*> g_pendingCoopBarrier;
 bool WaitsOnPoll(const KRequest* request) {
     std::lock_guard<std::mutex> lock(g_waitOnPollMutex);
     return g_waitOnPoll.count(request) != 0;
+}
+void MarkPendingCoopBarrier(const KRequest* request) {
+    std::lock_guard<std::mutex> lock(g_waitOnPollMutex);
+    g_pendingCoopBarrier.insert(request);
+}
+bool TakePendingCoopBarrier(const KRequest* request) {
+    std::lock_guard<std::mutex> lock(g_waitOnPollMutex);
+    return g_pendingCoopBarrier.erase(request) != 0;
 }
 }  // namespace
 
@@ -86,6 +96,7 @@ KRequest::~KRequest() {
     {
         std::lock_guard<std::mutex> lock(g_waitOnPollMutex);  // platform (SetWaitOnPoll)
         g_waitOnPoll.erase(this);
+        g_pendingCoopBarrier.erase(this);
     }
     LwMutex_Destroy(&m_mutex);
 }
@@ -108,6 +119,9 @@ bool KRequest::IsFinished(uint8_t* succeeded) {
         if (pending == kQueued || pending == kRunning) {
             uint8_t ignored = 0;
             Wait(&ignored);
+        }
+        if (dotd::platform::coop::IsActive() && TakePendingCoopBarrier(this)) {
+            dotd::platform::coop::OnDeterministicRequestCompleted();
         }
     }
     LwMutex_Lock(&m_mutex);
@@ -134,6 +148,7 @@ void KRequest::Wait(uint8_t* succeeded) {
 
 // 0x00058010 KRequest_SetQueued
 void KRequest::SetQueued() {
+    if (dotd::platform::coop::IsActive()) MarkPendingCoopBarrier(this);
     LwMutex_Lock(&m_mutex);
     OnQueued();
     m_state = kQueued;

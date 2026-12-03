@@ -67,6 +67,28 @@ struct Config {
     // X, Return, Space, PageDown, Keypad 0, ...; the actions and their defaults are sdl/app.cpp kKeyActions). The
     // launcher's Controls dialog writes them. In dotd.ini order: action (without "key_"), keys.
     std::vector<std::pair<std::string, std::string>> keyBindings;
+
+    // 2-player online P2P co-op (deterministic lockstep over UDP + UPnP auto-forwarding; platform/net/coop_session.h).
+    // Activated only by command-line --coop-host / --coop-join so launching dotd.exe directly stays vanilla.
+    enum class CoopMode : unsigned char { kOff = 0, kHost = 1, kJoin = 2 };
+    enum class CoopFpsMode : unsigned char {
+        kLock60 = 0,      // Strict PS3 60 Hz lockstep (fps::Unlocked = false)
+        kLock30 = 1,      // Strict 30 Hz lockstep (for weak PCs / high ping)
+        kDynamic60 = 2,   // Best fit: 30 / 60 Hz (starts 60)
+        kDynamic120 = 3,  // Best fit: 30 / 60 / 120 Hz (starts 60)
+        kDynamic240 = 4,  // Best fit: 30 / 60 / 120 / 240 Hz (starts 60; 240 gated on LAN/low ping)
+    };
+    CoopMode coopMode = CoopMode::kOff;
+    CoopFpsMode coopFpsMode = CoopFpsMode::kDynamic240;
+    bool coopUseRoom = false;      // true = WebRTC DataChannel via Room Code; false = Direct UDP / UPnP
+    std::string coopRoomCode;      // --coop-join-room CODE (or optional custom code for --coop-host-room)
+    std::string coopSignalUrl;     // --coop-signal URL (dotd.ini: coop_signal_url; Cloudflare signaling endpoint)
+    std::string coopAddress;       // --coop-join IP[:PORT] (or saved launcher default coop_host_addr)
+    int coopPort = 7777;           // --coop-host PORT or port parsed from --coop-join (dotd.ini: coop_port)
+    int coopDelay = 3;             // --coop-delay N (1..8 frames at 60 Hz; dotd.ini: coop_delay)
+    int coopTimeoutSec = 60;       // --coop-timeout N (handshake wait timeout in seconds)
+    bool coopNoUpnp = false;       // --coop-no-upnp (skip automatic router UPnP mapping)
+    std::string coopDesyncDir;     // --coop-desync-dump PATH (optional folder for desync diagnostics)
 };
 
 // Loads dotd.ini and applies argv options (--usrdir PATH, --lang N, --fullscreen [KIND], --fullscreen-mode KIND,

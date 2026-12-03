@@ -3,6 +3,7 @@
 #include "platform/config.h"
 #include "platform/fps.h"
 #include "platform/log.h"
+#include "platform/net/coop_session.h"
 #include "platform/sdl/app.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -20,6 +21,10 @@ void SetPacing(int fps);  // the platform's part of SetFps
 }
 
 void SetFps(int fps) {
+    if (coop::IsActive()) {
+        DOTD_LOG("coop: frame rate is managed by online co-op sync");
+        return;
+    }
     if (fps < 0) fps = 60;
     Config& config = MutableConfig();
     if (config.fps == fps && config.frameRate == fps) return;
@@ -30,6 +35,8 @@ void SetFps(int fps) {
     DOTD_LOG("fps: %d%s", fps, fps == 60 ? " (the original's pacing)" : fps == 0 ? " (no cap)" : "");
 }
 
+void SetCoopPacing(int fps) { SetPacing(fps); }
+
 #ifndef __EMSCRIPTEN__
 
 namespace {
@@ -37,7 +44,11 @@ void SetPacing(int fps) { sdl::SetFrameRate(fps); }
 }  // namespace
 
 void RunFrames(bool (*frame)(), void (*done)()) {
-    while (frame()) {
+    while (true) {
+        if (!coop::BeforeFrame()) break;
+        const bool more = frame();
+        coop::AfterFrame();
+        if (!more) break;
     }
     done();
 }
@@ -49,6 +60,24 @@ bool (*g_frame)() = nullptr;
 void (*g_done)() = nullptr;
 double g_period = 0.0;    // ms per game frame; 0 = every animation frame
 double g_nextSlot = 0.0;  // ms (emscripten_get_now): the next game frame is due at this time
+double g_rafWinStart = 0.0;
+int g_rafWinTicks = 0;
+
+void MeasureRafHz(double now) {
+    if (g_rafWinStart == 0.0) {
+        g_rafWinStart = now;
+        g_rafWinTicks = 0;
+        return;
+    }
+    ++g_rafWinTicks;
+    const double dt = now - g_rafWinStart;
+    if (dt >= 500.0 && g_rafWinTicks >= 5) {
+        const int hz = static_cast<int>((g_rafWinTicks * 1000.0) / dt + 0.5);
+        if (hz >= 20 && hz <= 500) coop::SetDisplayRefreshHz(hz);
+        g_rafWinStart = now;
+        g_rafWinTicks = 0;
+    }
+}
 
 // One browser animation frame. The display's refresh need not be the game's frame rate (60): a game frame runs
 // on the first animation frame at or after its slot on a fixed grid, so the average rate is exact whatever the
@@ -57,15 +86,54 @@ double g_nextSlot = 0.0;  // ms (emscripten_get_now): the next game frame is due
 // than a frame (a long frame, a hidden tab) restarts the grid instead of running frames back to back.
 void Tick() {
     web::NoteMainThreadTask();  // (the main thread was back in the browser: its next wait is a new one)
+    const double now = emscripten_get_now();
+    MeasureRafHz(now);
+    // Rejoining Guest catch-up: step multiple headless frames per rAF within a 12 ms slice so the browser
+    // keeps animating the loading bar at 60 FPS while catching up ~15x-30x faster than real time.
+    if (coop::IsFastForwarding()) {
+        const double budgetEnd = now + 12.0;
+        for (int batch = 0; batch < 16 && coop::IsFastForwarding(); ++batch) {
+            const coop::FrameStep step = coop::TryBeforeFrameNonBlocking();
+            if (step == coop::FrameStep::kWait) return;
+            if (step == coop::FrameStep::kEnd) {
+                emscripten_cancel_main_loop();
+                g_done();
+                DOTD_LOG("web: co-op rejoin ended");
+                return;
+            }
+            const bool more = g_frame();
+            coop::AfterFrame();
+            if (!more) {
+                emscripten_cancel_main_loop();
+                g_done();
+                DOTD_LOG("web: the game's main loop ended");
+                return;
+            }
+            if (emscripten_get_now() >= budgetEnd) break;
+        }
+        return;
+    }
     if (g_period > 0.0) {
-        const double now = emscripten_get_now();
         if (g_nextSlot == 0.0) g_nextSlot = now;
         if (now < g_nextSlot - 1.0) return;
+    }
+    if (coop::IsActive()) {
+        const coop::FrameStep step = coop::TryBeforeFrameNonBlocking();
+        if (step == coop::FrameStep::kWait) return;  // yield back without advancing g_nextSlot so arrival runs next rAF
+        if (step == coop::FrameStep::kEnd) {
+            emscripten_cancel_main_loop();
+            g_done();
+            DOTD_LOG("web: co-op session ended");
+            return;
+        }
+    }
+    if (g_period > 0.0) {
         g_nextSlot += g_period;
         if (now > g_nextSlot) g_nextSlot = now + g_period;
     }
     const double start = gfx::perf::g_enabled ? emscripten_get_now() : 0.0;
     const bool more = g_frame();
+    if (coop::IsActive()) coop::AfterFrame();
     if (gfx::perf::g_enabled) {
         // With DOTD_GFX_STATS: the game's own time in a long frame (the rest of a hitch is the browser's).
         const double took = emscripten_get_now() - start;
@@ -127,6 +195,11 @@ EMSCRIPTEN_KEEPALIVE void dotd_web_touch(int digital1, int digital2, int leftX, 
     sdl::SetTouchPad(static_cast<uint16_t>(digital1), static_cast<uint16_t>(digital2), static_cast<uint8_t>(leftX),
                      static_cast<uint8_t>(leftY), static_cast<uint8_t>(rightX), static_cast<uint8_t>(rightY));
 }
+EMSCRIPTEN_KEEPALIVE int dotd_web_coop_can_rejoin() { return coop::CanHostRejoin() ? 1 : 0; }
+EMSCRIPTEN_KEEPALIVE int dotd_web_coop_begin_rejoin_host(int delayFrames) {
+    return coop::BeginHostRejoinWeb(delayFrames) ? 1 : 0;
+}
+EMSCRIPTEN_KEEPALIVE void dotd_web_coop_cancel_rejoin() { coop::CancelHostRejoin(); }
 }
 
 void RunFrames(bool (*frame)(), void (*done)()) {

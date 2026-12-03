@@ -438,8 +438,13 @@ self.onmessage = async (event) => {
       }
       log('the store has ' + blobs.size + ' file(s), ' + (stored / 1048576).toFixed(0) + ' MB, from earlier visits');
       // The boot set: what the game reads before its first loading screen can show a wait.
-      bootPaths = ['GAME.KP3', 'EBOOT.elf'];
-      if (manifest.levels.length) bootPaths.push('LVL' + manifest.levels[0] + '/LVL' + manifest.levels[0] + '.KP3');
+      // Include default localisation files (00GLC / 00LLC000) so co-op boot never stalls on a 503 on first visit.
+      bootPaths = ['GAME.KP3', 'EBOOT.elf', '00GLC.KP3'];
+      if (manifest.levels.length) {
+        const l0 = manifest.levels[0];
+        bootPaths.push('LVL' + l0 + '/LVL' + l0 + '.KP3');
+        bootPaths.push('LVL' + l0 + '/00LLC' + l0 + '.KP3');
+      }
       for (const path of bootPaths) enqueue(path, 1);
       for (const path of FRONT_END) {
         if (manifest.files[path] && manifest.files[path].store) enqueue(path, 1.5);  // (after the boot set)

@@ -47,6 +47,8 @@
 #include "Renderware/rwcore/RwCamera.h"
 #include "Renderware/rwcore/RwMatrix.h"
 #include "crt/ppc_ops.h"
+#include "crt/rand.h"
+#include "platform/net/coop_session.h"
 #include "k2000/core/Stub.h"
 #include "k2000/cameras/CameraContext.h"
 #include "k2000/geometry/CGeometry.h"
@@ -69,7 +71,7 @@ const float kRandScale = [] {
 
 // Rand_Int, its low 16 bits (rldicl 48) as a float (fcfid + frsp: exact). Macros, so that the rand log
 // (DOTD_REPLAY_RANDLOG) names the function that draws.
-#define RandU16() static_cast<float>(static_cast<uint16_t>(Rand_Int()))
+#define RandU16() static_cast<float>(static_cast<uint16_t>(dotd::platform::coop::IsActive() ? crt::cosmetic_rand() : Rand_Int()))
 // The signed form: fmadds(u, TOC -0x4e48, 1.0f).
 #define RandSigned() ppc::fmadds(RandU16(), kRandScale, 1.0f)
 

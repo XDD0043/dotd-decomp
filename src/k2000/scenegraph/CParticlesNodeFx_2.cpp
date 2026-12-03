@@ -36,6 +36,8 @@
 #include "Renderware/rwcore/RwCamera.h"
 #include "Renderware/rwcore/RwMatrix.h"
 #include "crt/ppc_ops.h"
+#include "crt/rand.h"
+#include "platform/net/coop_session.h"
 #include "k2000/fx/ParticleUpdateScheduler.h"
 #include "k2000/misc/Engine.h"
 #include "k2000/render/CRenderer.h"
@@ -312,7 +314,8 @@ void PrepareParticleNodeForRendering(CParticlesNodeFx* node, RenderQueue** stage
                     const uint32_t bones = parent->GetSubtreeBoneCount(0);
                     for (uint32_t left = points; left != 0;) {
                         --left;
-                        const uint32_t product = (static_cast<uint32_t>(Rand_Int()) & 0xffffu) * bones;
+                        const uint32_t product =
+                            (static_cast<uint32_t>(dotd::platform::coop::IsActive() ? crt::cosmetic_rand() : Rand_Int()) & 0xffffu) * bones;
                         const uint32_t bone = (product >> 16) & 0xffffu;
                         if (isExcluded(static_cast<int8_t>(bone))) {
                             --points;

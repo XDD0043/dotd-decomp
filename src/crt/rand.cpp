@@ -8,12 +8,18 @@ constexpr uint32_t kMul = 0x19660d;    // 1664525
 constexpr uint32_t kAdd = 0x3c6ef35f;  // 1013904223 (addis 0x3c6f, subi 0xca1)
 
 thread_local RandState t_state = {1u, 0u, 0u, {}};
+thread_local uint32_t t_cosmeticSeed = 0x51a7c0deu;
 RandObserver g_observer = nullptr;
 }  // namespace
 
 RandState& ThreadRandState() { return t_state; }
 
 void SetRandObserver(RandObserver observer) { g_observer = observer; }
+
+int32_t cosmetic_rand() {
+    t_cosmeticSeed = t_cosmeticSeed * kMul + kAdd;
+    return static_cast<int32_t>((t_cosmeticSeed >> 1) & 0x3fffffffu);
+}
 
 // 0x0095eac0 rand
 int32_t rand() {

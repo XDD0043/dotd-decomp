@@ -29,6 +29,11 @@ std::string Trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
+std::string Lower(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
 // "WxH" (also "W*H" or "W,H"; 0x0 = the default) into its two numbers, each 0 or in 64..16384. False when malformed.
 bool ParseSize(const char* text, int* width, int* height) {
     if (text == nullptr) return false;
@@ -111,6 +116,25 @@ void Apply(Config& c, const std::string& key, const std::string& value) {
     else if (key == "fps") c.fps = std::atoi(value.c_str());
     else if (key == "show_fps") c.showFps = std::atoi(value.c_str()) != 0;
     else if (key == "shader_prebuild") c.shaderPrebuild = std::atoi(value.c_str()) != 0;
+    else if (key == "coop_port") {
+        const int p = std::atoi(value.c_str());
+        if (p > 0 && p <= 65535) c.coopPort = p;
+    } else if (key == "coop_host_addr") c.coopAddress = value;
+    else if (key == "coop_signal_url") c.coopSignalUrl = value;
+    else if (key == "coop_room") c.coopRoomCode = value;
+    else if (key == "coop_delay") {
+        const int d = std::atoi(value.c_str());
+        if (d >= 1 && d <= 8) c.coopDelay = d;
+    } else if (key == "coop_fps") {
+        const std::string v = Lower(value);
+        if (v == "lock60" || v == "60") c.coopFpsMode = Config::CoopFpsMode::kLock60;
+        else if (v == "lock30" || v == "30") c.coopFpsMode = Config::CoopFpsMode::kLock30;
+        else if (v == "auto60") c.coopFpsMode = Config::CoopFpsMode::kDynamic60;
+        else if (v == "auto120") c.coopFpsMode = Config::CoopFpsMode::kDynamic120;
+        else if (v == "auto240" || v == "auto") c.coopFpsMode = Config::CoopFpsMode::kDynamic240;
+        else CONFIG_WARN("config: WARNING: dotd.ini: coop_fps '%s' ignored (use lock60|lock30|auto60|auto120|auto240)",
+                         value.c_str());
+    }
     else if (key.compare(0, 4, "key_") == 0) c.keyBindings.emplace_back(key.substr(4), value);  // (sdl/app.cpp checks them)
     else CONFIG_WARN("config: WARNING: dotd.ini: unknown key '%s'; ignored", key.c_str());
 }
@@ -164,6 +188,18 @@ const Option kOptions[] = {
     {"--window", Value::kSize, false},
     {"--show-fps", Value::kOptional01, false},
     {"--shader-prebuild", Value::kOptional01, false},
+    // P2P 2-player online co-op (platform/net/coop_session.h)
+    {"--coop-host", Value::kInt, false},
+    {"--coop-join", Value::kText, false},
+    {"--coop-host-room", Value::kNone, false},
+    {"--coop-join-room", Value::kText, false},
+    {"--coop-room", Value::kText, false},
+    {"--coop-signal", Value::kText, false},
+    {"--coop-delay", Value::kInt, false},
+    {"--coop-fps", Value::kText, false},
+    {"--coop-timeout", Value::kInt, false},
+    {"--coop-no-upnp", Value::kNone, false},
+    {"--coop-desync-dump", Value::kText, false},
     // main.cpp
     {"--frames", Value::kInt, true},
     {"--headless", Value::kNone, true},
@@ -332,7 +368,66 @@ bool LoadConfig(int argc, char** argv, Config& out) {
             c.showFps = value == nullptr || value[0] == '1';
         } else if (std::strcmp(a, "--shader-prebuild") == 0) {
             c.shaderPrebuild = value == nullptr || value[0] == '1';
+        } else if (std::strcmp(a, "--coop-host") == 0) {
+            if (ParseInt(a, value, &number) && number > 0 && number <= 65535) {
+                c.coopMode = Config::CoopMode::kHost;
+                c.coopUseRoom = false;
+                c.coopPort = number;
+            } else {
+                CONFIG_WARN("config: WARNING: --coop-host '%s': expected port 1..65535; ignored", value);
+            }
+        } else if (std::strcmp(a, "--coop-join") == 0) {
+            c.coopMode = Config::CoopMode::kJoin;
+            c.coopUseRoom = false;
+            c.coopAddress = value;
+            const size_t colon = c.coopAddress.rfind(':');
+            if (colon != std::string::npos) {
+                int port = 0;
+                if (ParseInt("--coop-join port", c.coopAddress.substr(colon + 1).c_str(), &port) && port > 0 &&
+                    port <= 65535) {
+                    c.coopPort = port;
+                    c.coopAddress = c.coopAddress.substr(0, colon);
+                }
+            }
+        } else if (std::strcmp(a, "--coop-host-room") == 0) {
+            c.coopMode = Config::CoopMode::kHost;
+            c.coopUseRoom = true;
+        } else if (std::strcmp(a, "--coop-join-room") == 0) {
+            c.coopMode = Config::CoopMode::kJoin;
+            c.coopUseRoom = true;
+            c.coopRoomCode = value;
+        } else if (std::strcmp(a, "--coop-room") == 0) {
+            c.coopRoomCode = value;
+        } else if (std::strcmp(a, "--coop-signal") == 0) {
+            c.coopSignalUrl = value;
+        } else if (std::strcmp(a, "--coop-delay") == 0) {
+            if (ParseInt(a, value, &number)) {
+                if (number < 1) number = 1;
+                if (number > 8) number = 8;
+                c.coopDelay = number;
+            }
+        } else if (std::strcmp(a, "--coop-fps") == 0) {
+            const std::string v = Lower(value);
+            if (v == "lock60" || v == "60") c.coopFpsMode = Config::CoopFpsMode::kLock60;
+            else if (v == "lock30" || v == "30") c.coopFpsMode = Config::CoopFpsMode::kLock30;
+            else if (v == "auto60") c.coopFpsMode = Config::CoopFpsMode::kDynamic60;
+            else if (v == "auto120") c.coopFpsMode = Config::CoopFpsMode::kDynamic120;
+            else if (v == "auto240" || v == "auto") c.coopFpsMode = Config::CoopFpsMode::kDynamic240;
+            else CONFIG_WARN("config: WARNING: --coop-fps '%s' ignored (use lock60|lock30|auto60|auto120|auto240)",
+                             value);
+        } else if (std::strcmp(a, "--coop-timeout") == 0) {
+            if (ParseInt(a, value, &number) && number >= 1) c.coopTimeoutSec = number;
+        } else if (std::strcmp(a, "--coop-no-upnp") == 0) {
+            c.coopNoUpnp = true;
+        } else if (std::strcmp(a, "--coop-desync-dump") == 0) {
+            c.coopDesyncDir = value;
         }
+    }
+    if (c.coopMode != Config::CoopMode::kOff) {
+        // Initial pre-handshake pacing is 60 Hz; coop::InitAndHandshake applies the negotiated CoopFpsMode
+        // (lock60 / lock30 / auto60 / auto120) identically on Host and Guest before GameMain() starts.
+        c.fps = 60;
+        c.frameRate = 60;
     }
     // --fps N (any N but 60; negative = 60): the pacer's target and the 60 Hz timing calculation (platform/fps.h).
     if (c.fps < 0) c.fps = 60;

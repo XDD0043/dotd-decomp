@@ -21,6 +21,7 @@
 #include "platform/gfx/png.h"
 #include "platform/gfx/texture_transcode.h"
 #include "platform/log.h"
+#include "platform/net/coop_session.h"
 #include "platform/sdl/app.h"
 
 using namespace dotd::gfx::gl;
@@ -1725,6 +1726,7 @@ void EndFrame() {
     if (!g_ready) return;
     cg::PollBuilds();  // (the web build: the shader programs the browser finished building; nothing natively)
     ++g_frames;
+    if (platform::coop::IsFastForwarding()) return;
     MaybeScreenshot();
     ResolveInternal();  // (multisampled: the picture into g_colorTex)
     int ww = 0, wh = 0;

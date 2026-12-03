@@ -26,6 +26,8 @@ void SwapWindow();
 void LogFrameStats();
 // The frame rate while the game runs (platform SetFps): the pacing is chosen again.
 void SetFrameRate(int frameRate);
+// Microseconds spent sleeping inside WaitForSlot() on the most recent SwapWindow() call.
+uint64_t LastPaceWaitUs();
 void GetDrawableSize(int* width, int* height);
 // The window's size while the game runs (the web page: the canvas's pixels, which the page then scales).
 void SetWindowSize(int width, int height);

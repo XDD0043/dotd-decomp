@@ -81,6 +81,38 @@ else()
   message(STATUS "dotd: no astc-encoder clone at ${DOTD_ASTCENC_DIR}: phones without S3TC get RGBA8 textures")
 endif()
 
+# WebRTC DataChannel (optional native NAT hole punching + Desktop<->Web cross-play):
+# Built from pure source (libdatachannel + MbedTLS, no preinstalled OpenSSL required).
+set(DOTD_LIBDATACHANNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libdatachannel" CACHE PATH "libdatachannel source tree (v0.22.5)")
+set(DOTD_MBEDTLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/mbedtls" CACHE PATH "MbedTLS source tree (v3.6.2)")
+set(DOTD_HAVE_WEBRTC 0)
+if(NOT EMSCRIPTEN AND EXISTS "${DOTD_LIBDATACHANNEL_DIR}/CMakeLists.txt" AND EXISTS "${DOTD_MBEDTLS_DIR}/CMakeLists.txt")
+  set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+  set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+  set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${DOTD_MBEDTLS_DIR}" "${CMAKE_BINARY_DIR}/thirdparty/mbedtls" EXCLUDE_FROM_ALL)
+  foreach(_mt mbedcrypto mbedx509 mbedtls)
+    target_compile_definitions(${_mt} PUBLIC "MBEDTLS_USER_CONFIG_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbedtls_dotd_config.h\"")
+  endforeach()
+  if(NOT TARGET MbedTLS::MbedTLS)
+    add_library(MbedTLS::MbedTLS INTERFACE IMPORTED)
+    target_link_libraries(MbedTLS::MbedTLS INTERFACE mbedtls mbedx509 mbedcrypto)
+    target_include_directories(MbedTLS::MbedTLS INTERFACE "${DOTD_MBEDTLS_DIR}/include")
+  endif()
+  set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
+  set(NO_MEDIA ON CACHE BOOL "" FORCE)
+  set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+  set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+  set(NO_TESTS ON CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+  add_subdirectory("${DOTD_LIBDATACHANNEL_DIR}" "${CMAKE_BINARY_DIR}/thirdparty/libdatachannel" EXCLUDE_FROM_ALL)
+  set(DOTD_HAVE_WEBRTC 1)
+  message(STATUS "dotd: WebRTC DataChannel enabled (libdatachannel + MbedTLS)")
+elseif(NOT EMSCRIPTEN)
+  message(STATUS "dotd: no libdatachannel/mbedtls clone: Room Code WebRTC transport disabled (Direct UDP/UPnP still available)")
+endif()
+
 # ---- our code: floating point must match the PS3 (outputs/decompilation-plan.md section 4) ------
 # No contraction, no fast-math; decompiled code also needs wrapping integer arithmetic and no
 # strict aliasing. These options apply to dotd targets only, not to SDL.
@@ -105,10 +137,32 @@ function(dotd_target_setup target)
 endfunction()
 
 # Platform layer (replaces the PS3 SDK surface the game calls; the only place SDL is used)
+set(DOTD_BUILD_TAG_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/coop_build_tag.h")
+# Ensure header exists at configure time, then keep it fresh at build time (only coop_session.cpp includes it).
+execute_process(
+  COMMAND ${CMAKE_COMMAND} "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT_HEADER=${DOTD_BUILD_TAG_HEADER}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildTag.cmake"
+  RESULT_VARIABLE _build_tag_rc)
+if(NOT _build_tag_rc EQUAL 0)
+  message(FATAL_ERROR "dotd: BuildTag.cmake failed with exit code ${_build_tag_rc}")
+endif()
+add_custom_target(dotd_build_tag
+  COMMAND ${CMAKE_COMMAND} "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT_HEADER=${DOTD_BUILD_TAG_HEADER}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildTag.cmake"
+  COMMENT "Updating simulation build tag")
 file(GLOB_RECURSE DOTD_PLATFORM_SOURCES CONFIGURE_DEPENDS src/platform/*.cpp)
 add_library(dotd_platform STATIC ${DOTD_PLATFORM_SOURCES})
+add_dependencies(dotd_platform dotd_build_tag)
 dotd_target_setup(dotd_platform)
+target_include_directories(dotd_platform PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(dotd_platform PUBLIC SDL3::SDL3-static)
+if(WIN32 AND NOT EMSCRIPTEN)
+  target_link_libraries(dotd_platform PRIVATE ws2_32 winhttp)
+endif()
+target_compile_definitions(dotd_platform PRIVATE DOTD_HAVE_WEBRTC=${DOTD_HAVE_WEBRTC})
+if(DOTD_HAVE_WEBRTC)
+  target_link_libraries(dotd_platform PRIVATE datachannel-static)
+endif()
 target_compile_definitions(dotd_platform PRIVATE DOTD_HAVE_FFMPEG_BINK=${DOTD_HAVE_FFMPEG_BINK})
 if(DOTD_HAVE_FFMPEG_BINK)
   target_link_libraries(dotd_platform PRIVATE ffbink)
@@ -144,7 +198,7 @@ if(EMSCRIPTEN)
     -sENVIRONMENT=web,worker -sEXIT_RUNTIME=0
     -lidbfs.js
     "-sEXPORTED_RUNTIME_METHODS=['callMain','FS','IDBFS','ENV','addRunDependency','removeRunDependency']" -sINVOKE_RUN=0)
-  foreach(web_file index.html serve.py sw.js pack-worker.js manifest.webmanifest icon.svg
+  foreach(web_file index.html coop_webrtc.js serve.py sw.js pack-worker.js manifest.webmanifest icon.svg
           btn-triangle.png btn-circle.png btn-cross.png btn-square.png)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/web/${web_file} ${CMAKE_CURRENT_BINARY_DIR}/${web_file} COPYONLY)
   endforeach()

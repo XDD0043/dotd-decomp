@@ -386,6 +386,11 @@ if ($SelfTest) {
     Check "key label of one key" (Format-Keys "Return") ([DotdLauncher.Native]::KeyLabel(0x1C, $false))
     Check "resolution parse" ((Parse-Resolution "2560 x 1440 (screen)") -join "x") "2560x1440"
     Check "resolution parse, bad" ($null -eq (Parse-Resolution "big")) "True"
+    $Ini = Join-Path $StateDir "selftest\coop.ini"
+    Write-IniValues ([ordered]@{ coop_port = 7778; coop_host_addr = "192.168.1.42:7778"; coop_delay = 4; coop_fps = "auto240"; coop_signal_url = "https://example.workers.dev"; coop_room = "SPY49K" })
+    $coopRead = Read-Ini
+    Check "coop dotd.ini round-trip" ("{0}|{1}|{2}|{3}|{4}|{5}" -f $coopRead["coop_port"], $coopRead["coop_host_addr"], $coopRead["coop_delay"], $coopRead["coop_fps"], $coopRead["coop_signal_url"], $coopRead["coop_room"]) "7778|192.168.1.42:7778|4|auto240|https://example.workers.dev|SPY49K"
+    $Ini = $savedIni
     Remove-Item -Recurse -Force (Split-Path -Parent (Join-Path $StateDir "selftest\dotd.ini")) -ErrorAction SilentlyContinue
     if ($failures -eq 0) { Write-Host "self-test passed" } else { Write-Host "$failures failure(s)" }
     exit $failures
@@ -398,14 +403,20 @@ $UiFont = New-Object System.Drawing.Font("Segoe UI", 9)
 $BoldFont = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Dawn of the Dragon - Launcher"
+$buildTagSuffix = ""
+$tagHdrPath = Join-Path $ScriptDir "build\windows-msvc\generated\coop_build_tag.h"
+if (Test-Path -LiteralPath $tagHdrPath) {
+    $tagText = Get-Content -LiteralPath $tagHdrPath -Raw -ErrorAction SilentlyContinue
+    if ($tagText -match 'DOTD_BUILD_TAG\s+0x([0-9a-fA-F]+)') { $buildTagSuffix = "  (build $($Matches[1].ToLower()))" }
+}
+$form.Text = "Dawn of the Dragon - Launcher$buildTagSuffix"
 $form.Font = $UiFont
 $form.StartPosition = "CenterScreen"
 if (Test-Path -LiteralPath $Exe) { try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($Exe) } catch { } }
 $Scale = $form.CreateGraphics().DpiX / 96.0
 function S([double]$value) { return [int]([math]::Round($value * $Scale)) }
-$form.ClientSize = New-Object System.Drawing.Size((S 760), (S 600))
-$form.MinimumSize = New-Object System.Drawing.Size((S 640), (S 480))
+$form.ClientSize = New-Object System.Drawing.Size((S 780), (S 710))
+$form.MinimumSize = New-Object System.Drawing.Size((S 660), (S 560))
 
 $layout = New-Object System.Windows.Forms.TableLayoutPanel
 $layout.Dock = "Fill"
@@ -541,9 +552,30 @@ Add-Row $graphics "MSAA" @($msaaCombo, $fxaaCheck)
 Add-Row $graphics "" @($a2cCheck)
 $a2cCheck.AccessibleName = "Smooth leaves and grass"
 $fpsCombo = New-Combo @("60 (original)", "No cap (display rate)", "120", "144", "165", "240") $true 170
+$CoopFpsKeys = @("auto240", "auto120", "auto60", "lock60", "lock30")
+$coopFpsCombo = New-Combo @(
+    "Best fit (30/60/120/240)",
+    "Best fit (30 / 60 / 120)",
+    "Best fit (30 / 60)",
+    "Hard lock 60 (original)",
+    "Hard lock 30 (low-spec)"
+) $false 170
+$coopFpsCombo.AccessibleName = "Co-op frame rate"
+$coopFpsCombo.Visible = $false
+$coopFpsJoinCombo = New-Combo @("Synced from Host") $false 170
+$coopFpsJoinCombo.SelectedIndex = 0
+$coopFpsJoinCombo.Enabled = $false
+$coopFpsJoinCombo.Visible = $false
+$fpsHost = New-Object System.Windows.Forms.Panel
+$fpsHost.Width = S 170
+$fpsHost.Height = $fpsCombo.PreferredHeight
+foreach ($c in @($fpsCombo, $coopFpsCombo, $coopFpsJoinCombo)) {
+    $c.Location = New-Object System.Drawing.Point(0, 0)
+    $fpsHost.Controls.Add($c)
+}
 $vsyncCheck = New-Check "Vsync"
 $showFpsCheck = New-Check "Show FPS"
-Add-Row $graphics "Frame rate" @($fpsCombo, $vsyncCheck, $showFpsCheck)
+Add-Row $graphics "Frame rate" @($fpsHost, $vsyncCheck, $showFpsCheck)
 
 # Game.
 $gameGroup = New-SettingsGroup "Game"
@@ -558,13 +590,158 @@ $confirmLabel.Text = "Confirm button"
 $confirmLabel.AutoSize = $true
 Add-Row $gameGroup "Language" @($languageCombo, $confirmLabel, $confirmCombo)
 
+# Online Co-op (2P P2P).
+function Get-LanIpv4 {
+    try {
+        $sock = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+        $sock.Connect("8.8.8.8", 53)
+        $ip = ([System.Net.IPEndPoint]$sock.LocalEndPoint).Address.ToString()
+        $sock.Close()
+        return $ip
+    } catch { return "127.0.0.1" }
+}
+$coopGroup = New-SettingsGroup "Co-op"
+$coopModeCombo = New-Combo @("Solo / Local", "Host Online", "Join Online") $false 170
+$coopViaCombo = New-Combo @("Room Code", "Direct IP") $false 110
+$coopViaCombo.AccessibleName = "Connection method"
+$coopAdvButton = New-Object System.Windows.Forms.Button
+$coopAdvButton.Text = "Options..."
+$coopAdvButton.AutoSize = $true
+Add-Row $coopGroup "Mode" @($coopModeCombo, $coopViaCombo, $coopAdvButton)
+
+# Context-sensitive second row (hidden in Solo mode; shows only the controls needed for the chosen mode).
+$coopRow2Label = New-Object System.Windows.Forms.Label
+$coopRow2Label.Text = "Code"
+$coopRow2Label.AutoSize = $true
+$coopRow2Label.Anchor = "Left"
+$coopRow2Label.Margin = New-Object System.Windows.Forms.Padding(0, (S 6), (S 10), (S 6))
+$coopRow2Flow = New-Object System.Windows.Forms.FlowLayoutPanel
+$coopRow2Flow.AutoSize = $true
+$coopRow2Flow.WrapContents = $false
+$coopRow2Flow.Anchor = "Left"
+$coopRow2Flow.Margin = New-Object System.Windows.Forms.Padding(0, (S 2), 0, (S 2))
+
+$coopRoomBox = New-Object System.Windows.Forms.TextBox
+$coopRoomBox.Width = S 110
+$coopRoomBox.CharacterCasing = "Upper"
+$coopRoomBox.AccessibleName = "Room code"
+$coopRoomBox.Margin = New-Object System.Windows.Forms.Padding(0, (S 3), (S 8), (S 3))
+$copyRoomButton = New-Object System.Windows.Forms.Button
+$copyRoomButton.Text = "Copy Code"
+$copyRoomButton.AutoSize = $true
+$copyRoomButton.Margin = New-Object System.Windows.Forms.Padding(0, (S 1), (S 8), (S 1))
+$copyLanIpButton = New-Object System.Windows.Forms.Button
+$copyLanIpButton.Text = "Copy LAN IP"
+$copyLanIpButton.AutoSize = $true
+$copyLanIpButton.Margin = New-Object System.Windows.Forms.Padding(0, (S 1), (S 8), (S 1))
+$copyPubIpButton = New-Object System.Windows.Forms.Button
+$copyPubIpButton.Text = "Copy Public IP"
+$copyPubIpButton.AutoSize = $true
+$copyPubIpButton.Margin = New-Object System.Windows.Forms.Padding(0, (S 1), (S 8), (S 1))
+$coopAddrBox = New-Object System.Windows.Forms.TextBox
+$coopAddrBox.Width = S 170
+$coopAddrBox.Text = "127.0.0.1:7777"
+$coopAddrBox.AccessibleName = "Host IP:Port"
+$coopAddrBox.Margin = New-Object System.Windows.Forms.Padding(0, (S 3), (S 8), (S 3))
+foreach ($c in @($coopRoomBox, $copyRoomButton, $copyLanIpButton, $copyPubIpButton, $coopAddrBox)) {
+    $coopRow2Flow.Controls.Add($c)
+}
+$coopGroup.Controls.Add($coopRow2Label)
+$coopGroup.Controls.Add($coopRow2Flow)
+$coopGroup.SetColumnSpan($coopRow2Flow, 3)
+
+# Stored advanced co-op settings (edited via the Options... dialog so the main window stays clean).
+$script:CoopDelay = 3
+$script:CoopPort = 7777
+$script:CoopSignalUrl = "https://spyro-dotd.pages.dev/api/coop"
+
+function Show-CoopOptionsDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Co-op Options"
+    $dlg.Font = $UiFont
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.StartPosition = "CenterParent"
+    $dlg.ClientSize = New-Object System.Drawing.Size((S 390), (S 180))
+
+    $tbl = New-Object System.Windows.Forms.TableLayoutPanel
+    $tbl.Dock = "Fill"
+    $tbl.Padding = New-Object System.Windows.Forms.Padding((S 12))
+    $tbl.ColumnCount = 2
+    $tbl.RowCount = 4
+    [void]$tbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("AutoSize")))
+    [void]$tbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
+    $dlg.Controls.Add($tbl)
+
+    $addDlgRow = {
+        param($caption, $ctrl)
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = $caption
+        $lbl.AutoSize = $true
+        $lbl.Anchor = "Left"
+        $lbl.Margin = New-Object System.Windows.Forms.Padding(0, (S 6), (S 10), (S 6))
+        $ctrl.Anchor = "Left,Right"
+        $ctrl.Margin = New-Object System.Windows.Forms.Padding(0, (S 3), 0, (S 3))
+        $tbl.Controls.Add($lbl)
+        $tbl.Controls.Add($ctrl)
+    }
+
+    $delayCbo = New-Combo @("2 frames (LAN)", "3 frames (Default)", "4 frames", "5 frames", "6 frames") $false 160
+    $delayCbo.SelectedIndex = [math]::Max(0, [math]::Min(4, $script:CoopDelay - 2))
+    & $addDlgRow "Input delay" $delayCbo
+
+    $portTxt = New-Object System.Windows.Forms.TextBox
+    $portTxt.Text = "$($script:CoopPort)"
+    & $addDlgRow "Direct UDP port" $portTxt
+
+    $sigTxt = New-Object System.Windows.Forms.TextBox
+    $sigTxt.Text = $script:CoopSignalUrl
+    & $addDlgRow "Room server URL" $sigTxt
+
+    $btnPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $btnPanel.FlowDirection = "RightToLeft"
+    $btnPanel.Dock = "Fill"
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = "OK"
+    $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = "Cancel"
+    $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnPanel.Controls.Add($cancelBtn)
+    $btnPanel.Controls.Add($okBtn)
+    $tbl.Controls.Add((New-Object System.Windows.Forms.Label))
+    $tbl.Controls.Add($btnPanel)
+    $dlg.AcceptButton = $okBtn
+    $dlg.CancelButton = $cancelBtn
+
+    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        $script:CoopDelay = [math]::Max(2, [math]::Min(6, $delayCbo.SelectedIndex + 2))
+        if ($portTxt.Text -match '^\s*(\d{1,5})\s*$' -and [int]$matches[1] -ge 1 -and [int]$matches[1] -le 65535) {
+            $script:CoopPort = [int]$matches[1]
+        }
+        $script:CoopSignalUrl = $sigTxt.Text.Trim()
+        Save-Settings
+    }
+    $dlg.Dispose()
+}
+
 $tips = New-Object System.Windows.Forms.ToolTip
+$tips.SetToolTip($coopModeCombo, "Host plays as Spyro (saves stay on your PC). Join plays as Cynder (local saves untouched).")
+$tips.SetToolTip($coopViaCombo, "Room Code: easy 6-letter code, no port forwarding needed (works with the Web build).`nDirect IP: LAN or direct IP:port connection with automatic UPnP.")
+$tips.SetToolTip($coopAdvButton, "Configure input delay, UDP port, or Room Code server URL.")
+$tips.SetToolTip($coopRoomBox, "6-letter Room Code (leave blank when hosting to generate one automatically).")
+$tips.SetToolTip($copyRoomButton, "Copies the current Room Code to clipboard.")
+$tips.SetToolTip($copyLanIpButton, "Copies your local network IP:port for LAN play.")
+$tips.SetToolTip($copyPubIpButton, "Looks up your public IP and copies IP:port for direct internet play.")
 $tips.SetToolTip($resolutionCombo, "The pixels the game is rendered at. 16:9 sizes keep the original picture, only sharper; another aspect widens the view.`nType your own as WxH.")
 $tips.SetToolTip($fullscreenKind, "Borderless: other windows can show over the game, Alt+Tab is instant.`nExclusive: the screen switches to the resolution's mode; minimised on Alt+Tab.")
 $tips.SetToolTip($msaaCombo, "Multisampling: smooth polygon edges (the PS3 game had none). F3 changes it in the game.")
 $tips.SetToolTip($a2cCheck, "Alpha-to-coverage: MSAA also smooths cut-out leaves, grass and fences (Ctrl+F3 in the game).")
 $tips.SetToolTip($fxaaCheck, "An edge filter on the 3D picture (not the HUD), instead of MSAA: smooths every edge, softens fine detail a little (Shift+F3).")
-$tips.SetToolTip($fpsCombo, "60 is the original's timing. Above it the game keeps its speed (60 Hz timing). F2 switches 60 / no cap in the game.")
+$tips.SetToolTip($fpsCombo, "60 is the original's timing. Above it the game keeps its speed (60 Hz timing).")
+$tips.SetToolTip($coopFpsCombo, "Online Co-op sync rate (Host chooses for both players):`n- Best fit (30/60/120): starts at 60, steps up to 120 when both PCs + ping allow, steps down to 30 if either PC slows down.`n- Best fit (30/60): caps at 60, steps down to 30 if needed.`n- Hard lock 60: strict original PS3 60 Hz lockstep.`n- Hard lock 30: locked 30 Hz for low-spec PCs.")
+$tips.SetToolTip($coopFpsJoinCombo, "The Host controls the synchronized co-op frame rate.")
 
 # The log.
 $log = New-Object System.Windows.Forms.TextBox
@@ -596,6 +773,12 @@ function Set-Status([string]$text) { $statusLabel.Text = $text }
 function Add-Log([string]$text) {
     if ($log.TextLength -gt 600000) { $log.Text = $log.Text.Substring(300000) }
     $log.AppendText($text + "`r`n")
+    if ($text -match 'coop: ROOM CODE:\s*([A-Z0-9]{4,12})') {
+        $code = $matches[1]
+        $coopRoomBox.Text = $code
+        try { [System.Windows.Forms.Clipboard]::SetText($code) } catch {}
+        Set-Status "Room Code: $code (copied to clipboard! Share with your Partner)"
+    }
 }
 function Show-Message([string]$text, [string]$icon = "Information") {
     [void][System.Windows.Forms.MessageBox]::Show($form, $text, "Dawn of the Dragon", "OK", $icon)
@@ -642,6 +825,19 @@ function Load-Settings {
         $name = $Languages.Keys | Where-Object { $Languages[$_] -eq $language } | Select-Object -First 1
         if ($name) { Select-Item $languageCombo $name } else { $languageCombo.SelectedIndex = 0 }
         if ((& $get "enter_button" "1") -eq "0") { $confirmCombo.SelectedIndex = 1 } else { $confirmCombo.SelectedIndex = 0 }
+        $coopModeCombo.SelectedIndex = 0
+        $coopViaCombo.SelectedIndex = 0
+        $script:CoopSignalUrl = & $get "coop_signal_url" "https://spyro-dotd.pages.dev/api/coop"
+        $coopRoomBox.Text = & $get "coop_room" ""
+        $pVal = [int](& $get "coop_port" "7777")
+        $script:CoopPort = if ($pVal -ge 1 -and $pVal -le 65535) { $pVal } else { 7777 }
+        $coopAddrBox.Text = & $get "coop_host_addr" "127.0.0.1:7777"
+        $dVal = [int](& $get "coop_delay" "3")
+        $script:CoopDelay = [math]::Max(2, [math]::Min(6, $dVal))
+        $coopFpsKey = (& $get "coop_fps" "auto240").ToLowerInvariant()
+        $coopFpsIdx = [array]::IndexOf($CoopFpsKeys, $coopFpsKey)
+        $coopFpsCombo.SelectedIndex = if ($coopFpsIdx -ge 0) { $coopFpsIdx } else { 0 }
+        Update-CoopControls
         Update-AaChecks
     } finally {
         $script:Loading = $false
@@ -671,7 +867,46 @@ function Save-Settings {
     $values["show_fps"] = [int]$showFpsCheck.Checked
     if ($Languages.Contains($languageCombo.Text)) { $values["language"] = $Languages[$languageCombo.Text] }
     $values["enter_button"] = @(1, 0)[[math]::Max(0, $confirmCombo.SelectedIndex)]
+    $values["coop_port"] = $script:CoopPort
+    if (-not [string]::IsNullOrWhiteSpace($coopAddrBox.Text)) {
+        $values["coop_host_addr"] = $coopAddrBox.Text.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:CoopSignalUrl)) {
+        $values["coop_signal_url"] = $script:CoopSignalUrl
+    }
+    if (-not [string]::IsNullOrWhiteSpace($coopRoomBox.Text)) {
+        $values["coop_room"] = $coopRoomBox.Text.Trim().ToUpperInvariant()
+    }
+    $values["coop_delay"] = $script:CoopDelay
+    $values["coop_fps"] = $CoopFpsKeys[[math]::Max(0, [math]::Min($CoopFpsKeys.Count - 1, $coopFpsCombo.SelectedIndex))]
     Write-IniValues $values
+}
+
+function Update-CoopControls {
+    $m = $coopModeCombo.SelectedIndex
+    $isHost = $m -eq 1
+    $isJoin = $m -eq 2
+    $isOnline = $isHost -or $isJoin
+    $isRoom = $coopViaCombo.SelectedIndex -eq 0
+
+    $coopViaCombo.Visible = $isOnline
+    $coopAdvButton.Visible = $isOnline
+    $coopRow2Label.Visible = $isOnline
+    $coopRow2Flow.Visible = $isOnline
+
+    $coopRoomBox.Visible = $isOnline -and $isRoom
+    $copyRoomButton.Visible = $isHost -and $isRoom
+    $copyLanIpButton.Visible = $isHost -and (-not $isRoom)
+    $copyPubIpButton.Visible = $isHost -and (-not $isRoom)
+    $coopAddrBox.Visible = $isJoin -and (-not $isRoom)
+
+    if ($isRoom) { $coopRow2Label.Text = "Code" }
+    elseif ($isHost) { $coopRow2Label.Text = "Share" }
+    else { $coopRow2Label.Text = "Host IP" }
+
+    $fpsCombo.Visible = -not $isOnline
+    $coopFpsCombo.Visible = $isHost
+    $coopFpsJoinCombo.Visible = $isJoin
 }
 
 # MSAA and FXAA exclude each other: with MSAA on, FXAA is greyed out and unticked; with FXAA ticked, the MSAA list is
@@ -697,9 +932,37 @@ $a2cCheck.add_CheckedChanged({ if (-not $script:SyncingAa -and $a2cCheck.Enabled
 $fxaaCheck.add_CheckedChanged({ if (-not $script:SyncingAa -and $fxaaCheck.Enabled) { $script:FxaaWanted = $fxaaCheck.Checked; Update-AaChecks } })
 $msaaCombo.add_SelectedIndexChanged({ if (-not $script:Loading) { Update-AaChecks } })
 $onChange = { Invoke-Safe { Save-Settings } }
-foreach ($combo in @($resolutionCombo, $fullscreenKind, $msaaCombo, $fpsCombo, $languageCombo, $confirmCombo)) {
+foreach ($combo in @($resolutionCombo, $fullscreenKind, $msaaCombo, $fpsCombo, $coopFpsCombo, $languageCombo, $confirmCombo)) {
     $combo.add_SelectedIndexChanged($onChange)
 }
+$coopModeCombo.add_SelectedIndexChanged({ Invoke-Safe { Update-CoopControls } })
+$coopViaCombo.add_SelectedIndexChanged({ Invoke-Safe { Update-CoopControls } })
+$coopAdvButton.add_Click({ Invoke-Safe { Show-CoopOptionsDialog } })
+foreach ($box in @($coopAddrBox, $coopRoomBox)) { $box.add_Leave($onChange) }
+$copyRoomButton.add_Click({ Invoke-Safe {
+    $code = $coopRoomBox.Text.Trim().ToUpperInvariant()
+    if ([string]::IsNullOrWhiteSpace($code)) {
+        Set-Status "Click Start to generate a Room Code."
+        return
+    }
+    [System.Windows.Forms.Clipboard]::SetText($code)
+    Set-Status "Copied Room Code: $code"
+} })
+$copyLanIpButton.add_Click({ Invoke-Safe {
+    $addr = "$(Get-LanIpv4):$($script:CoopPort)"
+    [System.Windows.Forms.Clipboard]::SetText($addr)
+    Set-Status "Copied LAN address: $addr"
+    Add-Log "coop: LAN address copied to clipboard: $addr"
+} })
+$copyPubIpButton.add_Click({ Invoke-Safe {
+    $p = $script:CoopPort
+    Set-Status "Looking up public IP..."
+    $ip = (Invoke-RestMethod -Uri "https://api.ipify.org" -TimeoutSec 5).Trim()
+    $addr = "${ip}:$p"
+    [System.Windows.Forms.Clipboard]::SetText($addr)
+    Set-Status "Copied Public IP: $addr (UPnP opens UDP $p when you Start)"
+    Add-Log "coop: Public address copied to clipboard: $addr"
+} })
 foreach ($combo in @($resolutionCombo, $fpsCombo)) { $combo.add_Leave($onChange) }  # (typed values)
 foreach ($check in @($fullscreenCheck, $a2cCheck, $fxaaCheck, $vsyncCheck, $showFpsCheck)) { $check.add_CheckedChanged($onChange) }
 
@@ -724,8 +987,8 @@ $jobTimer = New-Object System.Windows.Forms.Timer
 $jobTimer.Interval = 200
 function Start-BatchJob([string]$title, [string]$name, [string[]]$lines, [scriptblock]$onExit) {
     if ($null -ne $script:Job) { Show-Message "Wait for this to finish first: $($script:Job.Title)"; return $false }
-    $batch = Join-Path $StateDir "$name.cmd"
-    $logFile = Join-Path $StateDir "$name.log"
+    $batch = Join-Path $StateDir "$name-$PID.cmd"
+    $logFile = Join-Path $StateDir "$name-$PID.log"
     [System.IO.File]::WriteAllLines($batch, [string[]]$lines, [System.Text.Encoding]::Default)  # (cmd reads the ANSI code page)
     Remove-Item -LiteralPath $logFile -ErrorAction SilentlyContinue
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -874,8 +1137,51 @@ function Start-Game {
         return
     }
     Save-Settings
-    $lines = @("@echo off", "cd /d `"$ExeDir`"", "`"$Exe`"")
-    [void](Start-BatchJob "Playing (the game's log follows)" "game" $lines {
+    $exeArgs = @()
+    $title = "Playing (the game's log follows)"
+    $m = $coopModeCombo.SelectedIndex
+    $isRoom = $coopViaCombo.SelectedIndex -eq 0
+    $delay = $script:CoopDelay
+    $coopFps = $CoopFpsKeys[[math]::Max(0, [math]::Min($CoopFpsKeys.Count - 1, $coopFpsCombo.SelectedIndex))]
+    if ($m -eq 1 -and $isRoom) {
+        if ([string]::IsNullOrWhiteSpace($script:CoopSignalUrl)) {
+            Show-Message "Set a Room server URL in Co-op -> Options... first (or switch to Direct IP)." "Warning"
+            Show-CoopOptionsDialog
+            if ([string]::IsNullOrWhiteSpace($script:CoopSignalUrl)) { return }
+        }
+        $exeArgs = @("--coop-host-room", "--coop-signal", "`"$($script:CoopSignalUrl)`"", "--coop-delay", "$delay", "--coop-fps", "$coopFps")
+        $room = $coopRoomBox.Text.Trim().ToUpperInvariant()
+        if ($room -match '^[A-Z0-9]{4,12}$') { $exeArgs += @("--coop-room", "$room") }
+        $title = "Hosting Online Co-op (Room Code will auto-copy)"
+    } elseif ($m -eq 2 -and $isRoom) {
+        if ([string]::IsNullOrWhiteSpace($script:CoopSignalUrl)) {
+            Show-Message "Set the Room server URL in Co-op -> Options... first." "Warning"
+            Show-CoopOptionsDialog
+            if ([string]::IsNullOrWhiteSpace($script:CoopSignalUrl)) { return }
+        }
+        $room = $coopRoomBox.Text.Trim().ToUpperInvariant()
+        if ([string]::IsNullOrWhiteSpace($room)) {
+            Show-Message "Enter the Host's Room Code first." "Warning"
+            return
+        }
+        $exeArgs = @("--coop-join-room", "$room", "--coop-signal", "`"$($script:CoopSignalUrl)`"")
+        $title = "Joining room $room..."
+    } elseif ($m -eq 1 -and (-not $isRoom)) {
+        $port = $script:CoopPort
+        $exeArgs = @("--coop-host", "$port", "--coop-delay", "$delay", "--coop-fps", "$coopFps")
+        $title = "Hosting Online Co-op on port $port"
+    } elseif ($m -eq 2 -and (-not $isRoom)) {
+        $addr = $coopAddrBox.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($addr)) {
+            Show-Message "Enter the Host's IP:Port (e.g. 192.168.1.5:7777)." "Warning"
+            return
+        }
+        $exeArgs = @("--coop-join", "`"$addr`"")
+        $title = "Joining $addr..."
+    }
+    $cmdLine = if ($exeArgs.Count -gt 0) { "`"$Exe`" $($exeArgs -join ' ')" } else { "`"$Exe`"" }
+    $lines = @("@echo off", "cd /d `"$ExeDir`"", $cmdLine)
+    [void](Start-BatchJob $title "game" $lines {
         param($code)
         if ($script:StopRequested) { Set-Status "The game was stopped" }
         elseif ($code -eq 0) { Set-Status "The game ended" }

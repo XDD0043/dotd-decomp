@@ -13,6 +13,9 @@ constexpr int32_t kRandMax = 0x3fffffff;
 
 // 0x0095eac0 rand
 int32_t rand();
+// Separate cosmetic PRNG used in P2P co-op for frustum-culled visual FX so camera/render differences never
+// perturb gameplay RNG. Unused in vanilla mode.
+int32_t cosmetic_rand();
 
 // The calling thread's state, for save states and tests.
 struct RandState {

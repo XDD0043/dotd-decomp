@@ -53,11 +53,11 @@ BLOB_PART = 16 * MB      # a blob is downloaded whole: parts as large as a host 
 VIDEO_PART = 4 * MB      # a video may be streamed: a part is what a read waits for
 VIDEO_FIRST = 256 * 1024  # its header and first second: what opening it waits for
 MUSIC_PART = 2 * MB
-WEB_FILES = ['index.html', 'dotd.js', 'dotd.wasm', 'sw.js', 'pack-worker.js', 'zstddec.js', 'zstddec.wasm',
+WEB_FILES = ['index.html', 'coop_webrtc.js', 'dotd.js', 'dotd.wasm', 'sw.js', 'pack-worker.js', 'zstddec.js', 'zstddec.wasm',
              'manifest.webmanifest', 'icon.svg',
              'btn-triangle.png', 'btn-circle.png', 'btn-cross.png', 'btn-square.png']
 # not built: taken from this folder, where they are edited
-PAGE_FILES = ['index.html', 'sw.js', 'pack-worker.js', 'manifest.webmanifest', 'icon.svg',
+PAGE_FILES = ['index.html', 'coop_webrtc.js', 'sw.js', 'pack-worker.js', 'manifest.webmanifest', 'icon.svg',
               'btn-triangle.png', 'btn-circle.png', 'btn-cross.png', 'btn-square.png']
 
 HEADERS = '''# The game runs on threads (SharedArrayBuffer): the page must be cross-origin isolated.
@@ -262,6 +262,36 @@ def main():
     shutil.copyfile(os.path.join(pack, 'usrdir.manifest'), os.path.join(out, 'pack', 'usrdir.manifest'))
     for name in WEB_FILES:
         shutil.copyfile(os.path.join(HERE if name in PAGE_FILES else web, name), os.path.join(out, name))
+    # Stamp the simulation build tag (from generated/coop_build_tag.h) into the deployed index.html.
+    build_tag = ''
+    tag_hdr = os.path.join(web, 'generated', 'coop_build_tag.h')
+    if os.path.isfile(tag_hdr):
+        with open(tag_hdr, encoding='utf-8', errors='replace') as f:
+            m = re.search(r'DOTD_BUILD_TAG\s+0x([0-9a-fA-F]+)', f.read())
+            if m:
+                build_tag = m.group(1).lower()
+    if build_tag:
+        idx_path = os.path.join(out, 'index.html')
+        with open(idx_path, encoding='utf-8') as f:
+            idx_html = f.read()
+        with open(idx_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(idx_html.replace('__DOTD_BUILD_TAG__', build_tag))
+    # Optional background artwork: read-only copy/JPEG conversion of PS3_GAME/PIC1.PNG -> bg.jpg (~200 KB).
+    bg_usrdir = usrdir
+    if not bg_usrdir:
+        sys.path.insert(0, HERE)
+        import serve
+        bg_usrdir = serve.find_usrdir(None)
+    if bg_usrdir:
+        pic1 = os.path.join(os.path.dirname(os.path.normpath(bg_usrdir)), 'PIC1.PNG')
+        bg_out = os.path.join(out, 'bg.jpg')
+        if os.path.isfile(pic1) and (not os.path.isfile(bg_out) or os.path.getsize(bg_out) == 0):
+            try:
+                from PIL import Image
+                with Image.open(pic1) as im:
+                    im.convert('RGB').save(bg_out, format='JPEG', quality=82, optimize=True, progressive=True)
+            except Exception as exc:
+                print('make_site.py: NOTE: could not write bg.jpg from PIC1.PNG (%s)' % exc)
     with open(os.path.join(out, '_headers'), 'w', encoding='utf-8', newline='\n') as f:
         f.write(HEADERS)
     with open(os.path.join(out, '404.html'), 'w', encoding='utf-8', newline='\n') as f:

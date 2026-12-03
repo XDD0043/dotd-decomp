@@ -11,6 +11,7 @@
 #include <mutex>
 
 #include "platform/log.h"
+#include "platform/net/coop_session.h"
 
 namespace dotd::audio {
 namespace {
@@ -49,6 +50,7 @@ struct State {
     Mode mode = Mode::Device;
     bool modeForced = false;
     bool initialised = false;
+    bool deterministicDevice = false;
     SDL_AudioStream* device = nullptr;
     Voice voices[kMaxVoices];
     Stream streams[kMaxStreams];
@@ -176,14 +178,25 @@ void InitLocked() {
         return;
     }
     SDL_AudioSpec spec{SDL_AUDIO_F32, 2, static_cast<int>(kOutputRate)};
-    st.device = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, DeviceCallback, nullptr);
+    const bool deterministic = dotd::platform::coop::IsActive();
+    st.device = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
+                                          deterministic ? nullptr : DeviceCallback, nullptr);
     if (st.device == nullptr) {
         DOTD_LOG("audio: no audio device (%s): capture mode", SDL_GetError());
         st.mode = Mode::Capture;
         return;
     }
+    st.deterministicDevice = deterministic;
     SDL_ResumeAudioStreamDevice(st.device);
-    DOTD_LOG("audio: device open, 48000 Hz stereo");
+    if (deterministic) {
+        // Pre-fill a 50 ms silence cushion on the hardware stream (does not advance st.mixed or any voice).
+        constexpr uint32_t kCushionFrames = kOutputRate / 20;
+        st.scratch.assign(2 * kCushionFrames, 0.0f);
+        SDL_PutAudioStreamData(st.device, st.scratch.data(), static_cast<int>(kCushionFrames * 8));
+        DOTD_LOG("audio: device open, 48000 Hz stereo (deterministic lockstep push)");
+    } else {
+        DOTD_LOG("audio: device open, 48000 Hz stereo");
+    }
 }
 
 struct Lock {
@@ -202,6 +215,7 @@ void SetMode(Mode mode) {
         st.modeForced = true;
         device = st.device;
         st.device = nullptr;
+        st.deterministicDevice = false;
         st.initialised = false;
     }
     if (device != nullptr) SDL_DestroyAudioStream(device);  // outside the lock: the callback takes it
@@ -221,6 +235,7 @@ void Shutdown() {
         std::lock_guard<std::mutex> lock(st.mutex);
         device = st.device;
         st.device = nullptr;
+        st.deterministicDevice = false;
     }
     if (device != nullptr) SDL_DestroyAudioStream(device);
 }
@@ -368,11 +383,21 @@ void StreamClear(int32_t stream) {
 void Advance(uint32_t frames) {
     Lock l;
     State& st = S();
-    if (st.mode != Mode::Capture) return;
+    if (st.mode != Mode::Capture && !st.deterministicDevice) return;
+    constexpr int kMaxQueuedBytes = static_cast<int>(kOutputRate * 8 * 150 / 1000);  // 150 ms cap
+    const bool pushOutput = st.deterministicDevice && st.device != nullptr && !dotd::platform::coop::IsFastForwarding();
+    if (pushOutput && frames > 0 && SDL_GetAudioStreamQueued(st.device) == 0) {
+        constexpr uint32_t kResumeCushion = kOutputRate / 30;  // 33 ms cushion after a pause/load stall
+        st.scratch.assign(2 * kResumeCushion, 0.0f);
+        SDL_PutAudioStreamData(st.device, st.scratch.data(), static_cast<int>(kResumeCushion * 8));
+    }
     while (frames > 0) {
         const uint32_t n = std::min(frames, kChunk);
         st.scratch.resize(2 * n);
         MixLocked(st.scratch.data(), n);
+        if (pushOutput && SDL_GetAudioStreamQueued(st.device) < kMaxQueuedBytes) {
+            SDL_PutAudioStreamData(st.device, st.scratch.data(), static_cast<int>(n * 8));
+        }
         frames -= n;
     }
 }
@@ -382,7 +407,7 @@ void OnGameFrame(float dt) {
     {
         Lock l;
         State& st = S();
-        if (st.mode != Mode::Capture || !(dt > 0.0f)) return;
+        if ((st.mode != Mode::Capture && !st.deterministicDevice) || !(dt > 0.0f)) return;
         st.carry += static_cast<double>(dt) * kOutputRate;
         frames = static_cast<uint32_t>(st.carry);
         st.carry -= frames;

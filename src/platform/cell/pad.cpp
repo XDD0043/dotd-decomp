@@ -4,6 +4,7 @@
 #include <mutex>
 
 #include "platform/cell/cell_errors.h"
+#include "platform/net/coop_session.h"
 #include "platform/sdl/app.h"
 
 namespace {
@@ -127,6 +128,11 @@ int32_t cellPadSetActDirect(uint32_t port_no, CellPadActParam* param) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_initialised) return CellError(CELL_PAD_ERROR_UNINITIALIZED);
         if (!param || port_no >= g_maxConnect) return CellError(CELL_PAD_ERROR_INVALID_PARAMETER);
+    }
+    if (dotd::platform::coop::IsActive()) {
+        if (static_cast<int>(port_no) != dotd::platform::coop::LocalPort()) return CELL_OK;
+        dotd::platform::sdl::Rumble(0, param->motor[0], param->motor[1]);
+        return CELL_OK;
     }
     dotd::platform::sdl::Rumble(static_cast<int>(port_no), param->motor[0], param->motor[1]);
     return CELL_OK;

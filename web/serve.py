@@ -60,6 +60,8 @@ MIME = {
     '.css': 'text/css; charset=utf-8',
     '.map': 'application/json',
     '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
     '.ico': 'image/x-icon',
     '.txt': 'text/plain; charset=utf-8',
     '.svg': 'image/svg+xml',

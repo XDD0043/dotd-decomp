@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "Spyro2008/misc/CoopStateHash.h"
 #include "k2000/misc/ClassRegistry.h"
 #include "k2000/system/CellSysutilCallback.h"
 #include "platform/cell/cell_errors.h"
@@ -34,9 +35,11 @@
 #include "platform/gfx/cg_program.h"
 #include "platform/gfx/device.h"
 #include "platform/log.h"
+#include "platform/net/coop_session.h"
 #include "platform/sdl/app.h"
 #include "platform/video/bink.h"
 #ifdef __EMSCRIPTEN__
+#include <emscripten.h>
 #include "platform/web/web.h"
 #endif
 
@@ -176,12 +179,30 @@ int RunTestPattern() {
 
 // Runs at normal return and at the game's exit(0) (CKGameLoop_ShutdownAndExit).
 void OnProcessExit() {
+    dotd::platform::coop::Shutdown();
     if (!g_windowOpen) return;
     dotd::platform::sdl::LogFrameStats();
     dotd::gfx::Shutdown();
     dotd::platform::sdl::Shutdown();
     g_windowOpen = false;
 }
+
+#ifdef __EMSCRIPTEN__
+dotd::platform::Config g_webCoopCfg;
+
+void WebCoopHandshakeTick() {
+    const auto st = dotd::platform::coop::StepHandshakeNonBlocking(g_webCoopCfg);
+    if (st == dotd::platform::coop::HandshakeStep::kPending) return;
+    emscripten_cancel_main_loop();
+    if (st != dotd::platform::coop::HandshakeStep::kReady) {
+        DOTD_LOG("coop: web handshake failed");
+        return;
+    }
+    RegisterAllClasses();
+    const char* const gameArgv[] = {"/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN"};
+    GameMain(1, gameArgv);
+}
+#endif
 
 }  // namespace
 
@@ -216,7 +237,15 @@ int main(int argc, char** argv) {
 
     // The game's frame buffer and its pixels (--resolution WxH; platform/gfx/device.h ScreenSize). Also headless: the
     // game makes its rasters at the game's size either way.
-    const dotd::gfx::ScreenSize screen = dotd::gfx::ScreenSizeFor(cfg.renderWidth, cfg.renderHeight);
+    dotd::gfx::ScreenSize screen = dotd::gfx::ScreenSizeFor(cfg.renderWidth, cfg.renderHeight);
+    if (cfg.coopMode != dotd::platform::Config::CoopMode::kOff &&
+        (screen.gameWidth != 1280 || screen.gameHeight != 720)) {
+        // Keep identical 1280x720 game frustum across both peers (16:9 pixel sizes like 1080p/1440p/4K already match).
+        DOTD_LOG("coop: clamping game frame buffer to 1280x720 for deterministic frustum parity");
+        screen.gameWidth = 1280;
+        screen.gameHeight = 720;
+        screen.pixelWidth = (screen.pixelHeight * 16 + 4) / 9;
+    }
     dotd::gfx::ConfigureScreen(screen);
     if (cfg.renderWidth != 0) {
         DOTD_LOG("main: rendering %dx%d pixels, the game's frame buffer %dx%d", screen.pixelWidth, screen.pixelHeight,
@@ -236,6 +265,26 @@ int main(int argc, char** argv) {
     std::atexit(OnProcessExit);
     dotd::platform::SetFrameLimit(frameLimit);
     if (testPattern) return RunTestPattern();
+
+    if (cfg.coopMode != dotd::platform::Config::CoopMode::kOff) {
+        dotd::platform::coop::SetSyncStateProvider(&dotd::coop::ComputeSyncState);
+#ifdef __EMSCRIPTEN__
+        g_webCoopCfg = cfg;
+        if (!dotd::platform::coop::BeginHandshakeNonBlocking(g_webCoopCfg, headless)) {
+            DOTD_LOG("coop: web session did not start");
+            return 1;
+        }
+        // Run D2P1 handshake + save sync asynchronously on rAF so browser WebRTC onmessage delivers packets,
+        // then launch GameMain() once both peers are ready!
+        emscripten_set_main_loop(&WebCoopHandshakeTick, 0, true);
+        return 0;
+#else
+        if (!dotd::platform::coop::InitAndHandshake(cfg, headless)) {
+            DOTD_LOG("coop: session did not start");
+            return 1;
+        }
+#endif
+    }
 
     RegisterAllClasses();
     // RPCS3 passes the EBOOT's path as argv[0]; the game stores it and parses the rest (none here).

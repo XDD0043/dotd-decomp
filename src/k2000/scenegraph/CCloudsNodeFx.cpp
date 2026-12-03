@@ -68,9 +68,13 @@ int32_t CCloudsNodeFx::Load(IKFile* file, int32_t type) {
 
 // ==== port-all P19 (for CKHkWeatherCenter): InitCloud, SetTargetParams, ApplyPendingParams ===========================
 
+#include "crt/rand.h"
+#include "platform/net/coop_session.h"
+
 namespace {
+inline int32_t CloudRandInt() { return dotd::platform::coop::IsActive() ? crt::cosmetic_rand() : Rand_Int(); }
 // rand() & 0xffff as a float (fcfid, frsp).
-float RandU16() { return static_cast<float>(static_cast<double>(static_cast<uint32_t>(Rand_Int()) & 0xffffu)); }
+float RandU16() { return static_cast<float>(static_cast<double>(static_cast<uint32_t>(CloudRandInt()) & 0xffffu)); }
 }  // namespace
 
 // 0x000d8178 CCloudsNodeFx_InitCloud_maybe
@@ -78,7 +82,7 @@ void CCloudsNodeFx::InitCloud(uint32_t index, int32_t atFarEdge, int32_t visible
     if (index > 99) return;
     SCloudsClusterData& cluster = m_asClusters[index];
     const SCloudsWeatherPreset& weather = m_asWeather[0];
-    const uint32_t r = static_cast<uint32_t>(Rand_Int()) & 0xffffu;
+    const uint32_t r = static_cast<uint32_t>(CloudRandInt()) & 0xffffu;
     const uint32_t delta = weather.m_ui32DeltaNbCloudsPerCluster;
     const int32_t count =
         static_cast<int32_t>((((r * (delta << 1)) >> 16) & 0xffffu) - delta + weather.m_ui32MedNbCloudsPerCluster);
@@ -109,8 +113,8 @@ void CCloudsNodeFx::InitCloud(uint32_t index, int32_t atFarEdge, int32_t visible
         cloud.m_afUnk00[0] = ppc::fmadds(RandU16(), scale, one);
         cloud.m_afUnk00[1] = ppc::fmadds(RandU16(), scale, one);
         cloud.m_afUnk00[2] = ppc::fmadds(RandU16(), scale, one);
-        cloud.m_fUnk10 = static_cast<float>((static_cast<uint32_t>(Rand_Int()) >> 15) & 1u) * half;
-        cloud.m_fUnk14 = static_cast<float>((static_cast<uint32_t>(Rand_Int()) >> 15) & 1u) * half;
+        cloud.m_fUnk10 = static_cast<float>((static_cast<uint32_t>(CloudRandInt()) >> 15) & 1u) * half;
+        cloud.m_fUnk14 = static_cast<float>((static_cast<uint32_t>(CloudRandInt()) >> 15) & 1u) * half;
     } while (i < cluster.m_ui32NbClouds);
 }
 

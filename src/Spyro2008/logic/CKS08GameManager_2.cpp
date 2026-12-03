@@ -119,6 +119,7 @@
 //   [ ] 0x9c6b60  IKCommonGameManager_vf35C  [inline]
 //   [ ] 0x9c6ba0  IKCommonGameManager_vf25C  [inline]
 #include "Spyro2008/logic/CKS08GameManager.h"
+#include "platform/net/coop_session.h"
 #include "platform/fps.h"
 
 #include <cstdlib>
@@ -796,6 +797,13 @@ void CKS08GameManager::HandleControllerDisconnect(uint8_t port) {
         return;
     }
     if (GetPlayerCount() == 1) return;  // vt+0x154
+    if (dotd::platform::coop::ConsumeSoloFallback()) {
+        // Online Co-op partner left: skip the blocking PS3 "Player 2's controller is not connected" modal
+        // (which cannot pump the browser event loop under Emscripten) and drop straight back to Solo AI.
+        m_ui8PausePlayer = 0;
+        SetPlayerCount(1);
+        return;
+    }
     const uint32_t saveRequest = m_flags64 & 2u;
     if (saveRequest != 0) return;
     m_unk4D0 = 1;
@@ -1083,6 +1091,15 @@ void CKS08GameManager::UpdateCommon(IKTime* frameClock) {
     m_aUnk480[4] = 0;
     m_aUnk480[5] = 0;
     m_aUnk480[6] = 0;
+
+    // Online P2P co-op: automatically activate 2-player mode as soon as gameplay begins (state 7) so both
+    // Spyro (Host / Port 0) and Cynder (Guest / Port 1) are player-controlled without toggling Pause -> 2 Players.
+    if (dotd::platform::coop::ShouldAuto2P() && m_gameState.m_ui8Current == 7 && GetPlayerCount() < 2) {
+        m_unk270 = 2;
+    } else if (dotd::platform::coop::ConsumeSoloFallback()) {
+        if (GetPlayerCount() > 1) SetPlayerCount(1);
+        if (m_unk270 == 2) m_unk270 = 0;
+    }
 
     // The second player's pad (+0x270: 1 = back to one player, 2 = waiting for pad 2). The +0x4d8 text is the
     // "connect pad 2" prompt and +0x4dc its timer: shown for a second, hidden for half a second, again. The

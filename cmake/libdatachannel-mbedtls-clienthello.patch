@@ -1,0 +1,96 @@
+diff --git a/src/impl/dtlstransport.cpp b/src/impl/dtlstransport.cpp
+index e2c389b..0700eef 100644
+--- a/src/impl/dtlstransport.cpp
++++ b/src/impl/dtlstransport.cpp
+@@ -656,9 +656,69 @@ int DtlsTransport::ReadCallback(void *ctx, unsigned char *buf, size_t len) {
+ 			if (t->demuxMessage(message))
+ 				continue;
+ 
++			// Reassemble fragmented DTLS epoch-0 ClientHello (Chrome PQ keyshare exceeds 1200 B MTU;
++			// MbedTLS 3.6.2's ssl_tls12_server.c rejects fragmented ClientHello records).
++			const auto *d = reinterpret_cast<const unsigned char *>(message->data());
++			const size_t n = message->size();
++			if (!t->mIsClient && t->state() == State::Connecting && n >= 25 &&
++			    d[0] == 22 && d[3] == 0 && d[4] == 0 && d[13] == 1) {
++				const size_t recLen = (size_t(d[11]) << 8) | d[12];
++				const size_t hsLen = (size_t(d[14]) << 16) | (size_t(d[15]) << 8) | d[16];
++				const uint16_t msgSeq = uint16_t((uint16_t(d[17]) << 8) | d[18]);
++				const size_t fragOff = (size_t(d[19]) << 16) | (size_t(d[20]) << 8) | d[21];
++				const size_t fragLen = (size_t(d[22]) << 16) | (size_t(d[23]) << 8) | d[24];
++				if (13 + recLen <= n && 12 + fragLen <= recLen && fragLen < hsLen &&
++				    hsLen > 0 && hsLen <= 16000 && fragOff + fragLen <= hsLen) {
++					if (t->mChTotalLen != hsLen || t->mChMsgSeq != msgSeq) {
++						t->mChMsgSeq = msgSeq;
++						t->mChTotalLen = hsLen;
++						t->mChHave = 0;
++						t->mChHasHdr = false;
++						t->mChBuf.assign(hsLen, 0);
++						t->mChMask.assign(hsLen, 0);
++					}
++					for (size_t i = 0; i < fragLen; ++i) {
++						t->mChBuf[fragOff + i] = d[25 + i];
++						if (!t->mChMask[fragOff + i]) {
++							t->mChMask[fragOff + i] = 1;
++							++t->mChHave;
++						}
++					}
++					if (!t->mChHasHdr || std::memcmp(d + 5, t->mChRecHdr + 5, 6) > 0) {
++						std::memcpy(t->mChRecHdr, d, 13);
++						t->mChHasHdr = true;
++					}
++					if (t->mChHave < t->mChTotalLen) {
++						continue;
++					}
++					const size_t fullRecLen = 12 + hsLen;
++					const size_t totalOut = 13 + fullRecLen;
++					if (totalOut <= len) {
++						std::memcpy(buf, t->mChRecHdr, 13);
++						buf[11] = static_cast<unsigned char>((fullRecLen >> 8) & 0xff);
++						buf[12] = static_cast<unsigned char>(fullRecLen & 0xff);
++						buf[13] = 1; // ClientHello
++						buf[14] = static_cast<unsigned char>((hsLen >> 16) & 0xff);
++						buf[15] = static_cast<unsigned char>((hsLen >> 8) & 0xff);
++						buf[16] = static_cast<unsigned char>(hsLen & 0xff);
++						buf[17] = static_cast<unsigned char>((msgSeq >> 8) & 0xff);
++						buf[18] = static_cast<unsigned char>(msgSeq & 0xff);
++						buf[19] = 0; buf[20] = 0; buf[21] = 0; // frag_offset = 0
++						buf[22] = buf[14]; buf[23] = buf[15]; buf[24] = buf[16]; // frag_len = hsLen
++						std::memcpy(buf + 25, t->mChBuf.data(), hsLen);
++						t->mChTotalLen = 0;
++						t->mChHave = 0;
++						t->mChHasHdr = false;
++						t->mChBuf.clear();
++						t->mChMask.clear();
++						return int(totalOut);
++					}
++				}
++			}
++
+ 			auto bufMin = std::min(len, size_t(message->size()));
+ 			std::memcpy(buf, message->data(), bufMin);
+-			return int(len);
++			return int(bufMin);
+ 		}
+ 
+ 		// Closed
+diff --git a/src/impl/dtlstransport.hpp b/src/impl/dtlstransport.hpp
+index 96565b6..cdd20b7 100644
+--- a/src/impl/dtlstransport.hpp
++++ b/src/impl/dtlstransport.hpp
+@@ -87,6 +87,16 @@ protected:
+ 	char mRandBytes[64];
+ 	mbedtls_tls_prf_types mTlsProfile = MBEDTLS_SSL_TLS_PRF_NONE;
+ 
++	// Reassembly state for fragmented DTLS ClientHello (e.g. Chrome PQ X25519MLKEM768 > 1200 B).
++	// MbedTLS 3.6.2 rejects fragmented ClientHello in ssl_tls12_server.c.
++	uint16_t mChMsgSeq = 0;
++	size_t mChTotalLen = 0;
++	size_t mChHave = 0;
++	unsigned char mChRecHdr[13] = {};
++	bool mChHasHdr = false;
++	std::vector<unsigned char> mChBuf;
++	std::vector<unsigned char> mChMask;
++
+ 	static int CertificateCallback(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags);
+ 	static int WriteCallback(void *ctx, const unsigned char *buf, size_t len);
+ 	static int ReadCallback(void *ctx, unsigned char *buf, size_t len);

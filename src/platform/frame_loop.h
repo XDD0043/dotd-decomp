@@ -19,5 +19,7 @@ float PresentedFps();
 // 60 Hz timing calculation (platform/fps.h) for any N but 60; 60 = the original's pacing. Main thread.
 // Native: F2 switches between 60 and no cap. Web: the page's "60 fps cap" check box (dotd_web_set_fps).
 void SetFps(int fps);
+// Used by coop_session when stepping between 30/60/120/240 Hz (updates native SDL pacer or web rAF period).
+void SetCoopPacing(int fps);
 
 }  // namespace dotd::platform

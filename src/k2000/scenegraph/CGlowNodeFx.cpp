@@ -81,9 +81,13 @@ int32_t CGlowNodeFx::Load(IKFile* file, int32_t type) {
     return 1;
 }
 
+#include "crt/rand.h"
+#include "platform/net/coop_session.h"
+
 namespace {
+#define GlowRandInt() (dotd::platform::coop::IsActive() ? crt::cosmetic_rand() : Rand_Int())
 // Rand_Int's low 16 bits as a float (rldicl 48, fcfid, frsp). A macro, so that the rand log names CGlowNodeFx.
-#define GlowRandU16() static_cast<float>(static_cast<uint16_t>(Rand_Int()))
+#define GlowRandU16() static_cast<float>(static_cast<uint16_t>(GlowRandInt()))
 
 // TOC -0x4f40 (0xb8000080, -1/32767.75...).
 const float kGlowRandScale = [] {
@@ -114,7 +118,7 @@ void TransformPointsStrided(const CMatrix34* m, uint8_t* out, int32_t outStride,
 // The flicker's alpha: (mean + amplitude) - ((r & 0xffff) * (2 * amplitude + 1) >> 16), one rand draw (mullw, rlwinm 16).
 #define GlowFlickerValue()                                                                        \
     (static_cast<uint32_t>(m_ui8FlickAlphaMean) + m_ui8FlickAlphaAmpl -                           \
-     ((static_cast<uint32_t>(static_cast<uint16_t>(Rand_Int())) *                                 \
+     ((static_cast<uint32_t>(static_cast<uint16_t>(GlowRandInt())) *                              \
        (((static_cast<uint32_t>(m_ui8FlickAlphaAmpl) << 1) & 0x1fe) + 1)) >> 16))
 // The size flicker factor: fmadds(fmadds(u, TOC -0x4f40, 1.0f), +0x50, 1.0f), one rand draw.
 #define GlowSizeFactor() ppc::fmadds(ppc::fmadds(GlowRandU16(), kGlowRandScale, 1.0f), m_f32FlickSizeCoeff, 1.0f)

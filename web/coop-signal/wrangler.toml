@@ -1,0 +1,16 @@
+name = "dotd-coop-signal"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "COOP_SIGNAL_HUB"
+class_name = "CoopSignalHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoopSignalHub"]
+
+# Optional Stage 3 rate-limited TURN relay (Cloudflare Calls, 1 TB/mo free):
+# Run once to enable automatic TURN fallback for strict symmetric NATs:
+#   npx wrangler secret put CF_TURN_TOKEN_ID
+#   npx wrangler secret put CF_TURN_API_TOKEN

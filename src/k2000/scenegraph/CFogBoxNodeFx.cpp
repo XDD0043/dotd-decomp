@@ -59,15 +59,17 @@
 #include "k2000/misc/ClassRegistry.h"
 #include "k2000/misc/FloatApproach.h"
 #include "k2000/misc/Mat4.h"
+#include "crt/rand.h"
 #include "k2000/render/CRenderer.h"
 #include "k2000/scenegraph/CSGMovable.h"
 #include "k2000/system/IKTime.h"
+#include "platform/net/coop_session.h"
 
 
 namespace {
 
 // Rand_Int's low 16 bits as a float (rldicl 48, fcfid, frsp). Macros, so that the rand log names the fog box.
-#define FogRandU16() static_cast<float>(static_cast<uint16_t>(Rand_Int()))
+#define FogRandU16() static_cast<float>(static_cast<uint16_t>(dotd::platform::coop::IsActive() ? crt::cosmetic_rand() : Rand_Int()))
 // fmadds(u, TOC -0x5038 (0xb8000080), TOC -0x5034 (1.0f)): (-1, 1].
 #define FogRandSigned() ppc::fmadds(FogRandU16(), kRandScale, 1.0f)
 

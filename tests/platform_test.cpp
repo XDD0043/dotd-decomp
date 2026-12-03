@@ -1,7 +1,10 @@
 // Unit tests for the platform shims that need no game data and no window.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #include "platform/cell/cell_errors.h"
 #include "platform/cell/fs.h"
@@ -10,6 +13,10 @@
 #include "platform/cell/sys_sync.h"
 #include "platform/cell/sysutil.h"
 #include "platform/config.h"
+#include "platform/net/coop_protocol.h"
+#include "platform/net/save_bundle.h"
+#include "platform/net/udp_socket.h"
+#include "platform/net/upnp.h"
 
 static int g_failures = 0;
 #define CHECK(cond)                                                              \
@@ -112,6 +119,111 @@ int main() {
     CHECK(g_exitEvents == 1);
     int32_t lang = -1;
     CHECK(cellSysutilGetSystemParamInt(CELL_SYSUTIL_SYSTEMPARAM_ID_LANG, &lang) == CELL_OK && lang == 1);
+
+    // P2P co-op: CompactPad round-trip
+    {
+        uint16_t src[24] = {};
+        src[CELL_PAD_BTN_OFFSET_DIGITAL1] = CELL_PAD_CTRL_START | CELL_PAD_CTRL_UP;
+        src[CELL_PAD_BTN_OFFSET_DIGITAL2] = CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_L2;
+        src[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 200;
+        src[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 40;
+        src[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 10;
+        src[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 250;
+        src[18] = 180;
+        src[19] = 0;
+        const dotd::platform::net::CompactPad cp = dotd::platform::net::EncodeCompactPad(src);
+        uint16_t dst[24] = {};
+        dotd::platform::net::DecodeCompactPad(cp, dst);
+        CHECK(dst[2] == src[2] && dst[3] == src[3]);
+        CHECK(dst[4] == 200 && dst[5] == 40 && dst[6] == 10 && dst[7] == 250);
+        CHECK(dst[10] == 255 && dst[14] == 255 && dst[15] == 0);
+        CHECK(dst[18] == 180 && dst[19] == 0);
+    }
+
+    // P2P co-op: UDP non-blocking loopback
+    {
+        namespace net = dotd::platform::net;
+        net::UdpSocket a, b;
+        CHECK(a.Open(0) && a.LocalPort() != 0);
+        CHECK(b.Open(0) && b.LocalPort() != 0);
+        uint8_t rx[64] = {};
+        net::Endpoint from = {};
+        CHECK(b.RecvFrom(rx, sizeof(rx), &from) == 0);  // non-blocking empty
+        net::Endpoint epB = {};
+        CHECK(net::ParseEndpoint("127.0.0.1", b.LocalPort(), &epB));
+        const char msg[] = "spyro-p2p";
+        CHECK(a.SendTo(epB, msg, sizeof(msg)));
+        int got = 0;
+        for (int i = 0; i < 50 && got == 0; ++i) got = b.RecvFrom(rx, sizeof(rx), &from);
+        CHECK(got == static_cast<int>(sizeof(msg)));
+        CHECK(std::memcmp(rx, msg, sizeof(msg)) == 0);
+        CHECK(from.port == a.LocalPort());
+    }
+
+    // P2P co-op: UPnP / CGNAT IP classifier, XML parser, STUN response decoder
+    {
+        namespace net = dotd::platform::net;
+        uint32_t ip = 0;
+        CHECK(net::ParseIpv4String("100.64.12.34", &ip) && net::IsPrivateOrCgnatIpv4(ip));   // CGNAT
+        CHECK(net::ParseIpv4String("100.127.255.1", &ip) && net::IsPrivateOrCgnatIpv4(ip));  // CGNAT upper
+        CHECK(net::ParseIpv4String("192.168.1.1", &ip) && net::IsPrivateOrCgnatIpv4(ip));
+        CHECK(net::ParseIpv4String("10.0.0.5", &ip) && net::IsPrivateOrCgnatIpv4(ip));
+        CHECK(net::ParseIpv4String("172.20.0.1", &ip) && net::IsPrivateOrCgnatIpv4(ip));
+        CHECK(net::ParseIpv4String("8.8.8.8", &ip) && !net::IsPrivateOrCgnatIpv4(ip));
+        CHECK(net::ParseIpv4String("100.63.0.1", &ip) && !net::IsPrivateOrCgnatIpv4(ip));
+
+        std::string val;
+        const std::string soap =
+            "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+            "<NewExternalIPAddress>203.0.113.42</NewExternalIPAddress>"
+            "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
+        CHECK(net::ExtractXmlTagValue(soap, "NewExternalIPAddress", &val) && val == "203.0.113.42");
+
+        // Synthesize RFC 5389 STUN Binding Success Response with XOR-MAPPED-ADDRESS for 203.0.113.42:54321.
+        uint8_t stun[32] = {};
+        stun[0] = 0x01; stun[1] = 0x01;  // Binding Success
+        stun[2] = 0x00; stun[3] = 0x0c;  // length 12
+        stun[4] = 0x21; stun[5] = 0x12; stun[6] = 0xA4; stun[7] = 0x42;  // magic cookie
+        for (int i = 0; i < 12; ++i) stun[8 + i] = static_cast<uint8_t>(0x10 + i);
+        stun[20] = 0x00; stun[21] = 0x20;  // XOR-MAPPED-ADDRESS
+        stun[22] = 0x00; stun[23] = 0x08;  // attr len 8
+        stun[24] = 0x00; stun[25] = 0x01;  // IPv4
+        const uint16_t xPort = static_cast<uint16_t>(54321u ^ 0x2112u);
+        stun[26] = static_cast<uint8_t>(xPort >> 8);
+        stun[27] = static_cast<uint8_t>(xPort & 0xffu);
+        stun[28] = 203u ^ 0x21u;
+        stun[29] = 0u ^ 0x12u;
+        stun[30] = 113u ^ 0xA4u;
+        stun[31] = 42u ^ 0x42u;
+        net::Endpoint parsed = {};
+        CHECK(net::ParseStunBindingResponse(stun, sizeof(stun), stun + 8, &parsed));
+        CHECK(parsed.IpString() == "203.0.113.42" && parsed.port == 54321u);
+    }
+
+    // P2P co-op: save bundle pack / unpack + CRC verification
+    {
+        namespace net = dotd::platform::net;
+        namespace fs = std::filesystem;
+        const std::string srcDir = net::CreateGuestTempSaveDir();
+        const std::string dstDir = net::CreateGuestTempSaveDir();
+        fs::create_directories(fs::path(srcDir) / "BLUS30205-SLOT0");
+        {
+            std::ofstream f1(fs::path(srcDir) / "BLUS30205-SLOT0" / "USR-DATA", std::ios::binary);
+            const char payload[] = "dotd-save-test-payload-12345";
+            f1.write(payload, sizeof(payload));
+        }
+        std::vector<uint8_t> blob;
+        uint32_t crc = 0;
+        CHECK(net::PackSaveFolder(srcDir, &blob, &crc));
+        CHECK(blob.size() > 16);
+        CHECK(!net::UnpackSaveFolder(blob, crc ^ 1u, dstDir));  // bad CRC rejected
+        CHECK(net::UnpackSaveFolder(blob, crc, dstDir));
+        std::ifstream f2(fs::path(dstDir) / "BLUS30205-SLOT0" / "USR-DATA", std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(f2)), std::istreambuf_iterator<char>());
+        CHECK(got.size() == sizeof("dotd-save-test-payload-12345") && std::memcmp(got.data(), "dotd-save-test-payload-12345", got.size()) == 0);
+        net::CleanupGuestTempSaveDir(srcDir);
+        net::CleanupGuestTempSaveDir(dstDir);
+    }
 
     if (g_failures == 0) std::printf("platform: all tests passed\n");
     return g_failures == 0 ? 0 : 1;
