@@ -1,4 +1,5 @@
 #include "platform/sdl/app.h"
+#include "platform/sdl/android_bridge.h"
 
 #include <SDL3/SDL.h>
 
@@ -48,21 +49,31 @@ uint16_t TriggerToByte(int16_t v) { return static_cast<uint16_t>(v <= 0 ? 0 : (s
 void OpenGamepad(SDL_JoystickID id) {
     SDL_Gamepad* gp = SDL_OpenGamepad(id);
     if (!gp) return;
-    std::lock_guard<std::mutex> lock(g_padMutex);
-    g_gamepads.push_back(gp);
-    DOTD_LOG("pad: connected '%s' as port %d", SDL_GetGamepadName(gp), static_cast<int>(g_gamepads.size() - 1));
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        g_gamepads.push_back(gp);
+        count = static_cast<int>(g_gamepads.size());
+        DOTD_LOG("pad: connected '%s' as port %d", SDL_GetGamepadName(gp), count - 1);
+    }
+    android_bridge::NotifyGamepadCount(count);
 }
 
 void CloseGamepad(SDL_JoystickID id) {
-    std::lock_guard<std::mutex> lock(g_padMutex);
-    for (size_t i = 0; i < g_gamepads.size(); ++i) {
-        if (SDL_GetGamepadID(g_gamepads[i]) == id) {
-            DOTD_LOG("pad: port %d disconnected", static_cast<int>(i));
-            SDL_CloseGamepad(g_gamepads[i]);
-            g_gamepads.erase(g_gamepads.begin() + static_cast<long>(i));
-            return;
+    int count = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        for (size_t i = 0; i < g_gamepads.size(); ++i) {
+            if (SDL_GetGamepadID(g_gamepads[i]) == id) {
+                DOTD_LOG("pad: port %d disconnected", static_cast<int>(i));
+                SDL_CloseGamepad(g_gamepads[i]);
+                g_gamepads.erase(g_gamepads.begin() + static_cast<long>(i));
+                count = static_cast<int>(g_gamepads.size());
+                break;
+            }
         }
     }
+    if (count >= 0) android_bridge::NotifyGamepadCount(count);
 }
 
 void ReadGamepad(SDL_Gamepad* gp, uint16_t w[24]) {
@@ -447,9 +458,11 @@ bool Init(const Config& cfg) {
         DOTD_LOG("sdl: SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+    // WebGL2 / Android = OpenGL ES 3.0 (platform/gfx/gl.h lists only entry points both have).
 #ifdef __EMSCRIPTEN__
-    // WebGL2 = OpenGL ES 3.0 (platform/gfx/gl.h lists only entry points both have), on the page's canvas.
     SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas");
+#endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -463,13 +476,15 @@ bool Init(const Config& cfg) {
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 #ifdef __EMSCRIPTEN__
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL;  // the canvas keeps the size asked for; the page scales it
+#elif defined(__ANDROID__)
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #else
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
     if (cfg.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     if (cfg.hiddenWindow) flags |= SDL_WINDOW_HIDDEN;
     int windowWidth = cfg.windowWidth, windowHeight = cfg.windowHeight;
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     // Exclusive full screen from the start: the window is shown once its display mode is set (below).
     const bool showLater = cfg.fullscreen && cfg.exclusiveFullscreen && !cfg.hiddenWindow;
     if (showLater) flags |= SDL_WINDOW_HIDDEN;
@@ -492,12 +507,23 @@ bool Init(const Config& cfg) {
         DOTD_LOG("sdl: SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     g_exclusiveFullscreen = cfg.exclusiveFullscreen;
     if (cfg.fullscreen) ApplyFullscreenKind();
     if (showLater) SDL_ShowWindow(g_window);
 #endif
+#ifdef __ANDROID__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 1);
+#endif
     g_context = SDL_GL_CreateContext(g_window);
+#ifdef __ANDROID__
+    if (!g_context) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 0);
+        g_context = SDL_GL_CreateContext(g_window);
+    } else {
+        DOTD_LOG("sdl: GL_KHR_no_error context enabled");
+    }
+#endif
     if (!g_context) {
         DOTD_LOG("sdl: SDL_GL_CreateContext failed: %s", SDL_GetError());
         return false;
@@ -529,6 +555,7 @@ void Shutdown() {
 }
 
 void PumpEvents() {
+    android_bridge::ApplyPendingSettings();
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
@@ -600,7 +627,14 @@ void UpdateTitleFps() {
     if (elapsed < 500000000ull) return;
     const double fps = s_windowFrames * 1e9 / static_cast<double>(elapsed);
     dotd::platform::g_presentedFps = static_cast<float>(fps);
-#ifndef __EMSCRIPTEN__
+#ifdef __ANDROID__
+    {
+        int p1Fps = 0, p2Fps = 0, rttMs = 0;
+        if (coop::GetPlayerFps(&p1Fps, &p2Fps, &rttMs)) {
+            android_bridge::NotifyCoopMetrics(p1Fps, p2Fps, coop::CurrentHz(), rttMs);
+        }
+    }
+#elif !defined(__EMSCRIPTEN__)
     char title[256];
     const char* aa = gfx::AntialiasingName();  // (F3 / Shift+F3: shown while not off)
     int p1Fps = 0, p2Fps = 0, rttMs = 0;
@@ -653,6 +687,11 @@ void SetFrameRate(int frameRate) {
     if (g_window != nullptr) ChoosePacing();
 }
 
+void SetVsync(bool vsync) {
+    g_vsyncWanted = vsync;
+    if (g_window != nullptr) ChoosePacing();
+}
+
 void GetDrawableSize(int* width, int* height) { SDL_GetWindowSizeInPixels(g_window, width, height); }
 
 void SetWindowSize(int width, int height) {
@@ -702,6 +741,11 @@ int ConnectedPadCount() {
     std::lock_guard<std::mutex> lock(g_padMutex);
     const int n = static_cast<int>(g_gamepads.size());
     return n > 0 ? n : 1;  // the keyboard counts as port 0
+}
+
+int PhysicalGamepadCount() {
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    return static_cast<int>(g_gamepads.size());
 }
 
 void Rumble(int port, uint8_t smallMotor, uint8_t largeMotor) {

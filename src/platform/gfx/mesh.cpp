@@ -18,12 +18,27 @@ namespace dotd::gfx {
 namespace {
 
 struct Mesh {
+    static constexpr int kDynSlots = 4;
     GLuint vao = 0;
     GLuint vbo = 0;
     GLuint ibo = 0;
     uint32_t enabledMask = 0;  // shader input slots with an attribute array
     uint32_t stride = 0;       // the layout CreateMesh was given (UpdateMesh)
     std::vector<MeshAttribute> attributes;
+    // 4-slot round-robin dynamic buffers for UpdateMesh: zero per-frame glBufferData allocations, zero GPU stalls,
+    // and 100% persistent across pauses/static frames.
+    GLuint dynVao[kDynSlots] = {};
+    GLuint dynVbo[kDynSlots] = {};
+    GLuint dynIbo[kDynSlots] = {};
+    size_t dynVboCap[kDynSlots] = {};
+    size_t dynIboCap[kDynSlots] = {};
+    uint32_t dynSlotFrame[kDynSlots] = {};  // FrameCount() + 1 when last written (0 = never)
+    int dynSlot = -1;                       // -1: static CreateMesh; 0..3: active dynamic slot
+    bool isStream = false;
+    bool usingRingVbo = false;
+    bool usingRingIbo = false;
+    size_t ringIboOffset = 0;
+    uint32_t ringIboFrame = 0;              // FrameCount() + 1 when ringIboOffset was allocated
     bool alive = false;        // false: no such mesh (never made, or destroyed)
 };
 // The meshes by id (perf: an array, a draw's lookup is an index; it was a hash map). Ids start at 1 and are never
@@ -107,9 +122,9 @@ uint32_t CreateMesh(const void* vertices, size_t vertexBytes, uint32_t stride, c
 bool UpdateMesh(uint32_t id, const void* vertices, size_t vertexBytes, uint32_t stride, const uint32_t* indices,
                 size_t indexCount, const MeshAttribute* attributes, int attributeCount) {
     if (!IsReady() || vertices == nullptr || vertexBytes == 0) return false;
-    const Mesh* found = FindMesh(id);
+    Mesh* found = FindMesh(id);
     if (found == nullptr) return false;
-    const Mesh& mesh = *found;
+    Mesh& mesh = *found;
     const bool indexed = indices != nullptr && indexCount != 0;
     if (mesh.stride != stride || mesh.attributes.size() != static_cast<size_t>(attributeCount) || indexed != (mesh.ibo != 0)) {
         return false;
@@ -122,19 +137,55 @@ bool UpdateMesh(uint32_t id, const void* vertices, size_t vertexBytes, uint32_t 
             return false;
         }
     }
-    // (glBufferData with the buffer's old storage orphaned: a draw of the last frame still in the driver's queue keeps
-    // the old contents)
-    glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertexBytes), vertices, GL_DYNAMIC_DRAW);
-    perf::Add(perf::kBufferUploads);
-    perf::Add(perf::kBufferBytes, vertexBytes);
-    if (indexed) {
-        GlBindVertexArray(mesh.vao);  // the element buffer binding belongs to the vertex array object
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexCount * sizeof(uint32_t)), indices, GL_DYNAMIC_DRAW);
-        perf::Add(perf::kBufferUploads);
-        perf::Add(perf::kBufferBytes, indexCount * sizeof(uint32_t));
+    const int slot = (mesh.dynSlot + 1) % Mesh::kDynSlots;
+    const uint32_t frameTag = FrameCount() + 1;
+    if (mesh.dynVao[slot] == 0) {
+        glGenVertexArrays(1, &mesh.dynVao[slot]);
+        GlBindVertexArray(mesh.dynVao[slot]);
+        glGenBuffers(1, &mesh.dynVbo[slot]);
+        glBindBuffer(GL_ARRAY_BUFFER, mesh.dynVbo[slot]);
+        for (const MeshAttribute& a : mesh.attributes) {
+            glEnableVertexAttribArray(a.location);
+            glVertexAttribPointer(a.location, a.components, a.normalizedBytes ? GL_UNSIGNED_BYTE : GL_FLOAT,
+                                  a.normalizedBytes ? 1 : 0, static_cast<GLsizei>(stride),
+                                  reinterpret_cast<const void*>(static_cast<uintptr_t>(a.offset)));
+        }
+        if (indexed) {
+            glGenBuffers(1, &mesh.dynIbo[slot]);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.dynIbo[slot]);
+        }
     }
+    const bool safeUnsync = (mesh.dynSlotFrame[slot] == 0) ||
+                            (frameTag >= mesh.dynSlotFrame[slot] + static_cast<uint32_t>(Mesh::kDynSlots));
+    auto uploadBuf = [&](GLenum target, GLuint buf, size_t& cap, const void* src, size_t bytes) {
+        glBindBuffer(target, buf);
+        if (bytes > cap) {
+            size_t newCap = cap > 0 ? cap : 4096;
+            while (newCap < bytes) newCap *= 2;
+            glBufferData(target, static_cast<GLsizeiptr>(newCap), nullptr, GL_DYNAMIC_DRAW);
+            cap = newCap;
+            perf::Add(perf::kBufferUploads);
+        }
+        if (gl::glMapBufferRange != nullptr && gl::glUnmapBuffer != nullptr) {
+            const GLbitfield flags = GL_MAP_WRITE_BIT | (safeUnsync ? GL_MAP_UNSYNCHRONIZED_BIT : GL_MAP_INVALIDATE_BUFFER_BIT);
+            void* dst = gl::glMapBufferRange(target, 0, static_cast<GLsizeiptr>(bytes), flags);
+            if (dst != nullptr) {
+                std::memcpy(dst, src, bytes);
+                gl::glUnmapBuffer(target);
+                perf::Add(perf::kBufferBytes, bytes);
+                return;
+            }
+        }
+        glBufferSubData(target, 0, static_cast<GLsizeiptr>(bytes), src);
+        perf::Add(perf::kBufferBytes, bytes);
+    };
+    uploadBuf(GL_ARRAY_BUFFER, mesh.dynVbo[slot], mesh.dynVboCap[slot], vertices, vertexBytes);
+    if (indexed) {
+        GlBindVertexArray(mesh.dynVao[slot]);  // keep dynIbo attached to dynVao[slot]
+        uploadBuf(GL_ELEMENT_ARRAY_BUFFER, mesh.dynIbo[slot], mesh.dynIboCap[slot], indices, indexCount * sizeof(uint32_t));
+    }
+    mesh.dynSlot = slot;
+    mesh.dynSlotFrame[slot] = frameTag;
     return true;
 }
 
@@ -145,6 +196,11 @@ void DestroyMesh(uint32_t id) {
         GlDeleteVertexArray(found->vao);
         glDeleteBuffers(1, &found->vbo);
         if (found->ibo != 0) glDeleteBuffers(1, &found->ibo);
+        for (int i = 0; i < Mesh::kDynSlots; ++i) {
+            if (found->dynVao[i] != 0) GlDeleteVertexArray(found->dynVao[i]);
+            if (found->dynVbo[i] != 0) glDeleteBuffers(1, &found->dynVbo[i]);
+            if (found->dynIbo[i] != 0) glDeleteBuffers(1, &found->dynIbo[i]);
+        }
     }
     *found = Mesh();  // (dead; the id is not given out again)
 }
@@ -176,6 +232,7 @@ uint32_t StreamMesh(const void* vertices, size_t vertexBytes, uint32_t stride, c
         }
         glGenBuffers(1, &mesh.ibo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);  // part of the VAO's state
+        mesh.isStream = true;
         StreamLayout s;
         s.stride = stride;
         s.attributes.assign(attributes, attributes + attributeCount);
@@ -183,22 +240,65 @@ uint32_t StreamMesh(const void* vertices, size_t vertexBytes, uint32_t stride, c
         g_streamMeshes.push_back(std::move(s));
         layout = &g_streamMeshes.back();
     }
-    const Mesh& mesh = g_meshes[layout->id];
+    Mesh& mesh = g_meshes[layout->id];
     GlBindVertexArray(mesh.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertexBytes), vertices, GL_STREAM_DRAW);
-    perf::Add(perf::kBufferUploads);
-    perf::Add(perf::kBufferBytes, vertexBytes);
+    uint32_t ringVbo = 0;
+    size_t ringOff = 0;
+    void* ringDst = AllocStreamRingVbo(vertexBytes, stride, &ringVbo, &ringOff);
+    if (ringDst != nullptr) {
+        std::memcpy(ringDst, vertices, vertexBytes);
+        glBindBuffer(GL_ARRAY_BUFFER, ringVbo);
+        for (const MeshAttribute& a : layout->attributes) {
+            glVertexAttribPointer(a.location, a.components, a.normalizedBytes ? GL_UNSIGNED_BYTE : GL_FLOAT,
+                                  a.normalizedBytes ? 1 : 0, static_cast<GLsizei>(stride),
+                                  reinterpret_cast<const void*>(ringOff + static_cast<uintptr_t>(a.offset)));
+        }
+        mesh.usingRingVbo = true;
+        perf::Add(perf::kBufferBytes, vertexBytes);
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+        if (mesh.usingRingVbo) {
+            for (const MeshAttribute& a : layout->attributes) {
+                glVertexAttribPointer(a.location, a.components, a.normalizedBytes ? GL_UNSIGNED_BYTE : GL_FLOAT,
+                                      a.normalizedBytes ? 1 : 0, static_cast<GLsizei>(stride),
+                                      reinterpret_cast<const void*>(static_cast<uintptr_t>(a.offset)));
+            }
+            mesh.usingRingVbo = false;
+        }
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertexBytes), vertices, GL_STREAM_DRAW);
+        perf::Add(perf::kBufferUploads);
+        perf::Add(perf::kBufferBytes, vertexBytes);
+    }
     // The index buffer is filled only when its first indexCount indices differ from these (a draw reads no further): the
-    // PTank quads' indices are one pattern, of which every draw takes the start.
+    // PTank quads' indices are one pattern, of which every draw takes the start. When using the persistent IBO ring,
+    // also re-upload once the previous frame's slice has rotated.
+    const uint32_t frameTag = FrameCount() + 1;
     if (indices != nullptr && indexCount != 0 &&
         (indexCount > layout->indices.size() ||
-         std::memcmp(indices, layout->indices.data(), indexCount * sizeof(uint32_t)) != 0)) {
-        // The VAO's element buffer is mesh.ibo: binding it again while the VAO is bound keeps it attached.
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexCount * sizeof(uint32_t)), indices, GL_STREAM_DRAW);
-        perf::Add(perf::kBufferUploads);
-        perf::Add(perf::kBufferBytes, indexCount * sizeof(uint32_t));
+         std::memcmp(indices, layout->indices.data(), indexCount * sizeof(uint32_t)) != 0 ||
+         (mesh.usingRingIbo && mesh.ringIboFrame != frameTag))) {
+        const size_t iBytes = indexCount * sizeof(uint32_t);
+        uint32_t ringIbo = 0;
+        size_t ringIboOff = 0;
+        void* ringIboDst = AllocStreamRingIbo(iBytes, sizeof(uint32_t), &ringIbo, &ringIboOff);
+        if (ringIboDst != nullptr) {
+            std::memcpy(ringIboDst, indices, iBytes);
+            if (!mesh.usingRingIbo) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ringIbo);  // attach ring IBO to this stream VAO
+                mesh.usingRingIbo = true;
+            }
+            mesh.ringIboOffset = ringIboOff;
+            mesh.ringIboFrame = frameTag;
+            perf::Add(perf::kBufferBytes, iBytes);
+        } else {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(iBytes), indices, GL_STREAM_DRAW);
+            mesh.usingRingIbo = false;
+            mesh.ringIboOffset = 0;
+            mesh.ringIboFrame = 0;
+            perf::Add(perf::kBufferUploads);
+            perf::Add(perf::kBufferBytes, iBytes);
+        }
         layout->indices.assign(indices, indices + indexCount);
     }
     return layout->id;
@@ -214,7 +314,8 @@ void DrawMesh(uint32_t id, uint32_t mode, bool indexed, uint32_t minIndex, uint3
     const Mesh* found = FindMesh(id);
     if (found == nullptr || !IsReady()) return;
     const Mesh& mesh = *found;
-    GlBindVertexArray(mesh.vao);
+    const GLuint vao = mesh.dynSlot >= 0 ? mesh.dynVao[mesh.dynSlot] : mesh.vao;
+    GlBindVertexArray(vao);
     perf::Add(perf::kDraws);
     if (defaults != nullptr) {
         if (defaults != g_defaultsTable) {
@@ -235,9 +336,20 @@ void DrawMesh(uint32_t id, uint32_t mode, bool indexed, uint32_t minIndex, uint3
         }
     }
     ApplyAlphaCoverage();  // (device.cpp: on for this draw only when its SetAlphaTest asked for it)
+    {
+        // Hardware VRS (GL_QCOM_shading_rate) strictly for soft alpha-blended 3D particle billboards (Stages 10, 13..15).
+        // Static world/character meshes (CreateMesh), cutout alpha-tested sparks, post-FX (Stage 16), and UI/HUD (17..22) stay 1x1.
+        const int stage = gpuprof::CurrentStage();
+        const bool particleVrs = mesh.isStream && (stage == 10 || (stage >= 13 && stage <= 15)) && GlBlendAndNoDepthWrite();
+        GlShadingRate(particleVrs ? ParticleShadingRate() : GL_SHADING_RATE_1X1_PIXELS_QCOM);
+    }
     const bool counted = gpuprof::VariantDrawBegin();  // DEV (gpuprof.h): the variant statistics' frames only
-    if (indexed && mesh.ibo != 0) {
-        glDrawRangeElements(mode, minIndex, maxIndex, static_cast<GLsizei>(count), GL_UNSIGNED_INT, nullptr);
+    const bool hasIbo = mesh.dynSlot >= 0 ? (mesh.dynIbo[mesh.dynSlot] != 0) : (mesh.ibo != 0);
+    if (indexed && hasIbo) {
+        const void* iboPtr = (mesh.dynSlot < 0 && mesh.usingRingIbo)
+                                 ? reinterpret_cast<const void*>(mesh.ringIboOffset)
+                                 : nullptr;
+        glDrawRangeElements(mode, minIndex, maxIndex, static_cast<GLsizei>(count), GL_UNSIGNED_INT, iboPtr);
     } else {
         glDrawArrays(mode, static_cast<GLint>(first), static_cast<GLsizei>(count));
     }

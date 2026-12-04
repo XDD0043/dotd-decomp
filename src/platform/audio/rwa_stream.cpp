@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -58,7 +58,7 @@ bool DecodeItem(const std::string& hostPath, uint32_t item, ItemSamples* out) {
     return true;
 }
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
 // The web build: the item is read (over HTTP) and decoded on a thread of its own, since the frame cannot wait
 // half a second for a music track; the voice starts when the samples are there.
 struct ItemLoad {
@@ -148,7 +148,7 @@ struct RwaStreamPlayer {
     dotd::audio::PcmWave wave;
     std::vector<int16_t> pcm;
     uint32_t pcmItem = 0xffffffffu;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     std::shared_ptr<ItemLoad> load;  // the item's samples on their way (see ItemLoad)
     std::shared_ptr<Feed> feed;      // a PCM source playing as it is read (see Feed)
     bool pcmSource = false;          // the source's first layer is 16-bit PCM
@@ -187,7 +187,7 @@ void OpenSource(RwaStreamPlayer* p) {
         return;
     }
     const dotd::audio::RwsLayer& y = file.layers[0];
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     p->pcmSource = file.IsPcm16(0);
     p->sourceRate = y.sampleRate;
     p->sourceChannels = y.channels;
@@ -211,7 +211,7 @@ void OpenSource(RwaStreamPlayer* p) {
 float ItemSeconds(const RwaStreamPlayer* p) { return p->item < p->items.size() ? p->items[p->item].seconds : 0.0f; }
 
 void StopVoice(RwaStreamPlayer* p) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (p->feed) {
         dotd::audio::StreamSetPaused(p->feed->stream, true);  // silent at once; the feed's thread removes the stream
         p->feed->stop.store(true);
@@ -225,7 +225,7 @@ void StopVoice(RwaStreamPlayer* p) {
 }
 
 void PushGain(RwaStreamPlayer* p) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (p->feed) {  // (a mixer stream is not scaled by the voices' master level: applied here)
         dotd::audio::StreamSetGain(p->feed->stream, p->volume * p->itemVolume * dotd::audio::VoiceMasterLevel());
     }
@@ -238,7 +238,7 @@ void PushGain(RwaStreamPlayer* p) {
 // The item's samples on a mixer voice from the current output position (decoded once per item).
 void StartVoice(RwaStreamPlayer* p) {
     if (p->voice >= 0 || dotd::audio::GetMode() == dotd::audio::Mode::Off) return;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (p->feed) {
         PushGain(p);  // (follows the master level)
         return;
@@ -257,7 +257,7 @@ void StartVoice(RwaStreamPlayer* p) {
         p->pcmItem = p->item;
         p->pcm.clear();
         p->wave = dotd::audio::PcmWave();
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
         std::shared_ptr<ItemLoad> load = std::make_shared<ItemLoad>();
         p->load = load;
         std::thread([load, path = p->hostPath, item = p->item]() {
@@ -276,7 +276,7 @@ void StartVoice(RwaStreamPlayer* p) {
         }
 #endif
     }
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (p->load) {
         if (!p->load->done.load()) return;  // (asked again by the next Step)
         if (p->load->ok) {
@@ -347,7 +347,7 @@ void TakeRequests(RwaStreamPlayer* p, bool* moved) {
                 *moved = true;
             } else if (p->state == kRwaStreamPaused || p->state == kRwaStreamPausing) {
                 if (p->voice >= 0) dotd::audio::VoiceSetPaused(p->voice, false);
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
                 if (p->feed) dotd::audio::StreamSetPaused(p->feed->stream, false);
 #endif
                 p->state = kRwaStreamPlaying;
@@ -365,7 +365,7 @@ void TakeRequests(RwaStreamPlayer* p, bool* moved) {
         case kRwaStreamCommandPause:
             if (p->state == kRwaStreamPlaying) {
                 if (p->voice >= 0) dotd::audio::VoiceSetPaused(p->voice, true);
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
                 if (p->feed) dotd::audio::StreamSetPaused(p->feed->stream, true);
 #endif
                 p->state = kRwaStreamPausing;

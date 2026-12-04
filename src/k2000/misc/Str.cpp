@@ -57,6 +57,7 @@
 
 #include "crt/rand.h"
 #include "crt/ppc_ops.h"
+#include "crt/simd_f32.h"
 #include "k2000/math/Vec3.h"
 #include "k2000/misc/ClassManager.h"
 #include "k2000/misc/Engine.h"
@@ -154,36 +155,38 @@ void BezierSampleLevels(int32_t count, const CVector3* points, float t, CVector3
     }
 }
 
-#if DOTD_PPC_HW_FMA
-// PERF: eight samples at a time, one per lane (the trails' strips were the largest single function of a frame). Every
-// lane runs the operations of BezierSampleLevels in their order on its own t: a float subtraction, then one fused
-// multiply-add (VFMADD: IEEE fusedMultiplyAdd, as ppc::fmadds), so each sample's point has the same bits. Only a NaN's
-// payload could differ from the library's: a sample with a NaN coordinate is left to the scalar code (a NaN anywhere in
-// a coordinate's levels reaches its result, every level's value being a sum that includes it).
+#if DOTD_SIMD_F32
+// PERF: kWideLanes samples at a time (8 on x86 AVX2+FMA3, 4 on ARM64 NEON), one per lane (the trails' strips were the
+// largest single function of a frame). Every lane runs the operations of BezierSampleLevels in their order on its own t:
+// a float subtraction, then one fused multiply-add (IEEE fusedMultiplyAdd, as ppc::fmadds), so each sample's point has
+// the same bits. Only a NaN's payload could differ from the library's: a sample with a NaN coordinate is left to the
+// scalar code (a NaN anywhere in a coordinate's levels reaches its result, every level's value being a sum that includes
+// it).
 constexpr int32_t kBezierLanePoints = 64;  // more control points than this: the scalar code
 
-// The points of the samples [first, first + 8) at the t values `ts`, into px / py / pz.
+// The points of the samples [first, first + kWideLanes) at the t values `ts`, into px / py / pz.
 void BezierSampleLanes(int32_t count, const CVector3* points, const float* ts, float* px, float* py, float* pz) {
-    __m256 bx[kBezierLanePoints], by[kBezierLanePoints], bz[kBezierLanePoints];
-    const __m256 t = _mm256_loadu_ps(ts);
+    using namespace dotd::simd;
+    F32xW bx[kBezierLanePoints], by[kBezierLanePoints], bz[kBezierLanePoints];
+    const F32xW t = LoadW(ts);
     for (int32_t j = 0; j < count - 1; ++j) {
         const CVector3& a = points[j];
         const CVector3& b = points[j + 1];
-        bz[j] = _mm256_fmadd_ps(_mm256_set1_ps(b.z - a.z), t, _mm256_set1_ps(a.z));
-        bx[j] = _mm256_fmadd_ps(_mm256_set1_ps(b.x - a.x), t, _mm256_set1_ps(a.x));
-        by[j] = _mm256_fmadd_ps(_mm256_set1_ps(b.y - a.y), t, _mm256_set1_ps(a.y));
+        bz[j] = FmaddW(SplatW(b.z - a.z), t, SplatW(a.z));
+        bx[j] = FmaddW(SplatW(b.x - a.x), t, SplatW(a.x));
+        by[j] = FmaddW(SplatW(b.y - a.y), t, SplatW(a.y));
     }
     for (int32_t n = count - 2; n >= 1; --n) {
         for (int32_t j = 0; j < n; ++j) {
-            bz[j] = _mm256_fmadd_ps(_mm256_sub_ps(bz[j + 1], bz[j]), t, bz[j]);
-            bx[j] = _mm256_fmadd_ps(_mm256_sub_ps(bx[j + 1], bx[j]), t, bx[j]);
-            by[j] = _mm256_fmadd_ps(_mm256_sub_ps(by[j + 1], by[j]), t, by[j]);
+            bz[j] = FmaddW(SubW(bz[j + 1], bz[j]), t, bz[j]);
+            bx[j] = FmaddW(SubW(bx[j + 1], bx[j]), t, bx[j]);
+            by[j] = FmaddW(SubW(by[j + 1], by[j]), t, by[j]);
         }
     }
-    _mm256_storeu_ps(px, bx[0]);
-    _mm256_storeu_ps(py, by[0]);
-    _mm256_storeu_ps(pz, bz[0]);
-    _mm256_zeroupper();  // (the code around this is not VEX-encoded)
+    StoreW(px, bx[0]);
+    StoreW(py, by[0]);
+    StoreW(pz, bz[0]);
+    EndWide();
 }
 #endif
 }  // namespace
@@ -193,21 +196,22 @@ void Bezier_SampleCurvePoints(int32_t count, const CVector3* points, int32_t sam
     const float step = 1.0f / static_cast<float>(static_cast<double>(samples - 1));  // TOC -0x7fb0
     if (samples - 1 == -1) return;
     float t = 0.0f;  // TOC -0x7fa8
-#if DOTD_PPC_HW_FMA
+#if DOTD_SIMD_F32
     // PERF (BezierSampleLanes): 2 .. kBezierLanePoints control points, the output not overlapping the control points
-    // (the loop below reads them again for every sample) and an FMA3 CPU; else the loop below.
+    // (the loop below reads them again for every sample) and hardware FMA SIMD; else the loop below.
     const uintptr_t pointsBegin = reinterpret_cast<uintptr_t>(points), pointsEnd = reinterpret_cast<uintptr_t>(points + (count > 0 ? count : 0));
     const uintptr_t outBegin = reinterpret_cast<uintptr_t>(out), outEnd = reinterpret_cast<uintptr_t>(out + (samples > 0 ? samples : 0));
-    if (ppc::detail::g_hardwareFma && count >= 2 && count <= kBezierLanePoints && samples >= 1 &&
+    if (dotd::simd::Available() && count >= 2 && count <= kBezierLanePoints && samples >= 1 &&
         (outEnd <= pointsBegin || pointsEnd <= outBegin)) {
+        constexpr int32_t kW = dotd::simd::kWideLanes;
         for (int32_t i = 0; i < samples;) {
-            const int32_t lanes = samples - i < 8 ? samples - i : 8;
-            float ts[8] = {};  // (an unused lane computes the curve at 0)
+            const int32_t lanes = samples - i < kW ? samples - i : kW;
+            float ts[kW] = {};  // (an unused lane computes the curve at 0)
             for (int32_t k = 0; k < lanes; ++k) {
                 ts[k] = t;
                 t = t + step;  // the running sum of the loop below (one more sum after the last sample, unused)
             }
-            float px[8], py[8], pz[8];
+            float px[kW], py[kW], pz[kW];
             BezierSampleLanes(count, points, ts, px, py, pz);
             for (int32_t k = 0; k < lanes; ++k) {
                 CVector3& o = out[i + k];

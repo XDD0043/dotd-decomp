@@ -228,8 +228,8 @@ bool ContainsWord(const std::string& line, const std::string& name) { return Rep
 
 bool ScalarizeEnabled() {
     static const bool on = [] {
-#ifdef __EMSCRIPTEN__
-        bool enabled = true;  // (the web build: the phones)
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+        bool enabled = true;  // (web + Android: phone GPUs, especially Adreno)
 #else
         bool enabled = false;
 #endif

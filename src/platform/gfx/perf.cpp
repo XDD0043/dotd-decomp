@@ -162,6 +162,9 @@ void Init(void* (*getProc)(const char* name)) {
     glEndQuery_ = reinterpret_cast<PFN_EndQuery>(getProc("glEndQuery"));
     glGetQueryObjectuiv_ = reinterpret_cast<PFN_GetQueryObjectuiv>(getProc("glGetQueryObjectuiv"));
     glGetQueryObjectui64v_ = reinterpret_cast<PFN_GetQueryObjectui64v>(getProc("glGetQueryObjectui64v"));
+    if (glGetQueryObjectui64v_ == nullptr) {
+        glGetQueryObjectui64v_ = reinterpret_cast<PFN_GetQueryObjectui64v>(getProc("glGetQueryObjectui64vEXT"));
+    }
     g_haveQueries = glGenQueries_ != nullptr && glDeleteQueries_ != nullptr && glBeginQuery_ != nullptr &&
                     glEndQuery_ != nullptr && glGetQueryObjectuiv_ != nullptr && glGetQueryObjectui64v_ != nullptr;
     if (g_haveQueries) {

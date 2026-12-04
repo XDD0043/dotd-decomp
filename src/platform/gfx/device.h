@@ -65,6 +65,7 @@ bool SetPixelSize(int width, int height);
 // the triangle's, not the texture's): alpha-to-coverage below gives them the samples too.
 int SetAntialiasing(int samples, bool fxaa);
 int MsaaSamples();
+int MaxMsaaSamples();
 bool FxaaEnabled();
 const char* AntialiasingName();  // "off", "FXAA", "MSAA 4x", "MSAA 4x + A2C", "MSAA 4x + A2C + FXAA"
 // Alpha-to-coverage under MSAA (on by default; nothing without samples): a draw whose alpha test keeps the alpha above

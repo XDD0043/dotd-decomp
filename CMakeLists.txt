@@ -25,8 +25,14 @@ if(EMSCRIPTEN)
 endif()
 
 # ---- third party (built from source) -------------------------------------------------------------
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
+if(ANDROID)
+  # SDL3's Android SDLActivity loads libSDL3.so then libmain.so; shared SDL3 ensures all JNI entry points stay exported.
+  set(SDL_SHARED ON CACHE BOOL "" FORCE)
+  set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+else()
+  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+endif()
 set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -67,18 +73,44 @@ else()
                       "(thirdparty/README.md), or pass -DDOTD_NO_VIDEO=ON for a build without them.")
 endif()
 
-# ASTC block packing: ARM's astc-encoder, a source clone (thirdparty/README.md). Only the web build links it: there a
+# ASTC block packing: ARM's astc-encoder, a source clone (thirdparty/README.md). Linked on web and Android: there a
 # GPU without S3TC gets the DXT textures rewritten as ASTC 4x4 (platform/gfx/texture_transcode.h); natively it is only
-# the transcoder test's. Scalar code (no SSE / NEON paths: the same everywhere, wasm included).
+# the transcoder test's. Scalar on web/x86; NEON on Android arm64-v8a.
 set(DOTD_ASTCENC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/astc-encoder" CACHE PATH "astc-encoder source tree (tag 5.5.0)")
 if(EXISTS "${DOTD_ASTCENC_DIR}/Source/astcenc_symbolic_physical.cpp")
   file(GLOB DOTD_ASTCENC_SOURCES "${DOTD_ASTCENC_DIR}/Source/astcenc_*.cpp")
   add_library(astcenc_pack STATIC EXCLUDE_FROM_ALL ${DOTD_ASTCENC_SOURCES})
   target_include_directories(astcenc_pack PUBLIC "${DOTD_ASTCENC_DIR}/Source")
-  target_compile_definitions(astcenc_pack PUBLIC ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_NEON=0 ASTCENC_SVE=0
+  if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    set(DOTD_ASTCENC_NEON 1)
+  else()
+    set(DOTD_ASTCENC_NEON 0)
+  endif()
+  target_compile_definitions(astcenc_pack PUBLIC ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_NEON=${DOTD_ASTCENC_NEON} ASTCENC_SVE=0
                              ASTCENC_POPCNT=0 ASTCENC_F16C=0)
 else()
   message(STATUS "dotd: no astc-encoder clone at ${DOTD_ASTCENC_DIR}: phones without S3TC get RGBA8 textures")
+endif()
+
+# Zstandard decompression (for Android site/ pack asset downloader & cache: pack/manifest.json v2 blobs & deltas).
+set(DOTD_ZSTD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zstd" CACHE PATH "zstd source tree")
+if(ANDROID AND EXISTS "${DOTD_ZSTD_DIR}/lib/decompress/zstd_decompress.c")
+  set(DOTD_ZSTD_DEC_SOURCES
+    "${DOTD_ZSTD_DIR}/lib/common/debug.c"
+    "${DOTD_ZSTD_DIR}/lib/common/entropy_common.c"
+    "${DOTD_ZSTD_DIR}/lib/common/error_private.c"
+    "${DOTD_ZSTD_DIR}/lib/common/fse_decompress.c"
+    "${DOTD_ZSTD_DIR}/lib/common/xxhash.c"
+    "${DOTD_ZSTD_DIR}/lib/common/zstd_common.c"
+    "${DOTD_ZSTD_DIR}/lib/decompress/huf_decompress.c"
+    "${DOTD_ZSTD_DIR}/lib/decompress/zstd_ddict.c"
+    "${DOTD_ZSTD_DIR}/lib/decompress/zstd_decompress.c"
+    "${DOTD_ZSTD_DIR}/lib/decompress/zstd_decompress_block.c"
+  )
+  add_library(zstd_dec STATIC EXCLUDE_FROM_ALL ${DOTD_ZSTD_DEC_SOURCES})
+  target_include_directories(zstd_dec PUBLIC "${DOTD_ZSTD_DIR}/lib" PRIVATE "${DOTD_ZSTD_DIR}/lib/common")
+  target_compile_definitions(zstd_dec PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_SUPPORT=0)
+  target_compile_options(zstd_dec PRIVATE -O3)
 endif()
 
 # WebRTC DataChannel (optional native NAT hole punching + Desktop<->Web cross-play):
@@ -120,11 +152,15 @@ if(MSVC)
   set(DOTD_COMPILE_OPTIONS /fp:precise /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
 else()
   set(DOTD_COMPILE_OPTIONS -ffp-contract=off -fno-fast-math -fno-strict-aliasing -fwrapv)
+  if(ANDROID)
+    # -O3 + ThinLTO across all game & platform TUs (preserves strict IEEE/no-contraction FP parity).
+    list(PREPEND DOTD_COMPILE_OPTIONS -O3 -flto=thin)
+  endif()
 endif()
 
 # DOTD_PS3_LAYOUT: 1 when pointers are 32-bit, enabling the static_asserts that check struct layouts against
-# the PS3 offsets. That is the Win32 parity preset's job: the web build (wasm32) leaves them off, like x64.
-if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT EMSCRIPTEN)
+# the PS3 offsets. That is the Win32 parity preset's job: web (wasm32) and Android leave them off, like x64.
+if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT EMSCRIPTEN AND NOT ANDROID)
   set(DOTD_LAYOUT_DEFINE DOTD_PS3_LAYOUT=1)
 else()
   set(DOTD_LAYOUT_DEFINE DOTD_PS3_LAYOUT=0)
@@ -155,7 +191,12 @@ add_library(dotd_platform STATIC ${DOTD_PLATFORM_SOURCES})
 add_dependencies(dotd_platform dotd_build_tag)
 dotd_target_setup(dotd_platform)
 target_include_directories(dotd_platform PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(dotd_platform PUBLIC SDL3::SDL3-static)
+if(ANDROID)
+  target_link_libraries(dotd_platform PUBLIC SDL3::SDL3)
+  target_link_libraries(dotd_platform PRIVATE android log)
+else()
+  target_link_libraries(dotd_platform PUBLIC SDL3::SDL3-static)
+endif()
 if(WIN32 AND NOT EMSCRIPTEN)
   target_link_libraries(dotd_platform PRIVATE ws2_32 winhttp)
 endif()
@@ -167,9 +208,13 @@ target_compile_definitions(dotd_platform PRIVATE DOTD_HAVE_FFMPEG_BINK=${DOTD_HA
 if(DOTD_HAVE_FFMPEG_BINK)
   target_link_libraries(dotd_platform PRIVATE ffbink)
 endif()
-if(EMSCRIPTEN AND TARGET astcenc_pack)
+if((EMSCRIPTEN OR ANDROID) AND TARGET astcenc_pack)
   target_link_libraries(dotd_platform PRIVATE astcenc_pack)
   target_compile_definitions(dotd_platform PRIVATE DOTD_HAVE_ASTCENC=1)
+endif()
+if(ANDROID AND TARGET zstd_dec)
+  target_link_libraries(dotd_platform PRIVATE zstd_dec)
+  target_compile_definitions(dotd_platform PRIVATE DOTD_HAVE_ZSTD=1)
 endif()
 
 # Game and engine sources (one .cpp per reconstructed original translation unit)
@@ -178,6 +223,15 @@ file(GLOB_RECURSE DOTD_GAME_SOURCES CONFIGURE_DEPENDS src/crt/*.cpp src/k2000/*.
 add_library(dotd_game STATIC ${DOTD_GAME_SOURCES})
 dotd_target_setup(dotd_game)
 target_link_libraries(dotd_game PUBLIC dotd_platform)
+
+if(ANDROID)
+  # SDL3's Android SDLActivity loads libSDL3.so and libmain.so, then invokes SDL_main from src/main.cpp.
+  add_library(main SHARED src/main.cpp)
+  dotd_target_setup(main)
+  target_link_options(main PRIVATE -flto=thin -Wl,--gc-sections)
+  target_link_libraries(main PRIVATE dotd_game)
+  return()  # tests are desktop-native only
+endif()
 
 add_executable(dotd src/main.cpp)
 dotd_target_setup(dotd)

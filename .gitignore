@@ -48,6 +48,24 @@ compile_commands.json
 # Explicitly included README screenshot.
 !/docs/media/web-build.webp
 
+# Touch controls used by the web and Android builds.
+!/web/btn-circle.png
+!/web/btn-cross.png
+!/web/btn-square.png
+!/web/btn-triangle.png
+!/android/app/src/main/res/drawable-nodpi/btn_circle.png
+!/android/app/src/main/res/drawable-nodpi/btn_cross.png
+!/android/app/src/main/res/drawable-nodpi/btn_square.png
+!/android/app/src/main/res/drawable-nodpi/btn_triangle.png
+
+# Android build output and local tools.
+/android/.gradle/
+/android/local.properties
+/android/app/.cxx/
+/android/gradle/wrapper/gradle-wrapper.jar
+*.apk
+*.aab
+
 # FFmpeg and zstd are fetched separately; SDL is a Git submodule. CMake downloads SDL and FFmpeg
 # into thirdparty/.fetched/ when they are missing (cmake/FetchDeps.cmake).
 /thirdparty/ffmpeg/

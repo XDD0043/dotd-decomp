@@ -79,6 +79,24 @@ downloads the game data level by level. The zstd source is needed for that mode
 (see [thirdparty/README.md](thirdparty/README.md)). Details are in
 [web/README.md](web/README.md).
 
+## Android build (arm64-v8a)
+
+Use JDK 21, Gradle 8.12, and Android SDK Platform 35 with NDK `27.3.13750724` and
+CMake `3.31.6`. Set `JAVA_HOME` and `ANDROID_HOME` and put Gradle on `PATH`.
+Run `git submodule update --init thirdparty/SDL` to get SDL's Java sources.
+
+Clone zstd into `thirdparty/zstd` to enable the pack downloader. The optional
+ASTC encoder and the native WebRTC dependencies for room-code cross-play are
+listed in [thirdparty/README.md](thirdparty/README.md).
+
+On Windows, `tools\build_android.bat release` writes
+`build/android/dotd-arm64-release.apk`. With Gradle directly, run
+`gradle -p android :app:assembleRelease`. That APK is written under
+`android/app/build/outputs/apk/release/`.
+
+See [Android graphics and performance](docs/ANDROID_GFX_OPTIMIZATIONS.md) for
+the rendering options and benchmark results.
+
 ## Game data
 
 Supply your own copy of the game (the launcher's **Game:** button does the rest). By hand: copy `dotd.ini.example` to `dotd.ini` in the

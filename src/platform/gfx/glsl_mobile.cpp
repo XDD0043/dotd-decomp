@@ -12,9 +12,9 @@ namespace dotd::gfx::cg {
 
 namespace {
 
-bool Switch(const char* name, const char* what) {
+bool Switch(const char* name, const char* what, bool defaultOn = false) {
     const char* env = std::getenv(name);
-    const bool on = env != nullptr && std::strcmp(env, "1") == 0;
+    const bool on = env != nullptr ? (std::strcmp(env, "1") == 0) : defaultOn;
     if (on) DOTD_LOG("cg: %s (%s=1)", what, name);
     return on;
 }
@@ -47,8 +47,14 @@ constexpr const char kSkinCount[] = "int numWeights = 0;\n";
 
 }  // namespace
 
+#ifdef __ANDROID__
+constexpr bool kMobileDefaultOn = true;
+#else
+constexpr bool kMobileDefaultOn = false;
+#endif
+
 bool DiscardSplitEnabled() {
-    static const bool on = Switch("DOTD_DISCARD_SPLIT", "a second program without the alpha-test tail for the draws without an alpha test");
+    static const bool on = Switch("DOTD_DISCARD_SPLIT", "a second program without the alpha-test tail for the draws without an alpha test", kMobileDefaultOn);
     return on;
 }
 
@@ -66,7 +72,7 @@ std::string WithoutAlphaTestTail(const std::string& pixelGlsl) {
 }
 
 bool UnrollSkinEnabled() {
-    static const bool on = Switch("DOTD_UNROLL_SKIN", "the skinning loop unrolled");
+    static const bool on = Switch("DOTD_UNROLL_SKIN", "the skinning loop unrolled", kMobileDefaultOn);
     return on;
 }
 
@@ -121,7 +127,7 @@ std::string UnrollSkinLoop(const std::string& vertexGlsl) {
 }
 
 bool TrimVaryingsEnabled() {
-    static const bool on = Switch("DOTD_TRIM_VARYINGS", "the texture coordinate varying as a vec2");
+    static const bool on = Switch("DOTD_TRIM_VARYINGS", "the texture coordinate varying as a vec2", kMobileDefaultOn);
     return on;
 }
 

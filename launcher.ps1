@@ -404,7 +404,7 @@ $BoldFont = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontSt
 
 $form = New-Object System.Windows.Forms.Form
 $buildTagSuffix = ""
-$tagHdrPath = Join-Path $ScriptDir "build\windows-msvc\generated\coop_build_tag.h"
+$tagHdrPath = Join-Path $BuildDir "generated\coop_build_tag.h"
 if (Test-Path -LiteralPath $tagHdrPath) {
     $tagText = Get-Content -LiteralPath $tagHdrPath -Raw -ErrorAction SilentlyContinue
     if ($tagText -match 'DOTD_BUILD_TAG\s+0x([0-9a-fA-F]+)') { $buildTagSuffix = "  (build $($Matches[1].ToLower()))" }

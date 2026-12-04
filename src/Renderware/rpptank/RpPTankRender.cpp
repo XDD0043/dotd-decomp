@@ -56,6 +56,7 @@
 #include "Renderware/rwcore/RwTexture.h"
 #include "Renderware/rwcore/RwTypes.h"
 #include "crt/ppc_ops.h"
+#include "crt/simd_f32.h"
 #include "crt/xlround.h"
 #include "crt/xsin.h"
 #include "platform/gfx/fixed_lighting.h"
@@ -420,70 +421,70 @@ PTANK_INLINE void VmxRotatedQuad(QuadVertex* v, const uint8_t* p, const Instance
     SetW(v);
 }
 
-#if PTANK_X86
+#if DOTD_SIMD_F32
 // dotd perf: four particles of the VMX instancers (index 3 / 5) at once, as the PS3 does them: VmxSinCosLane and
-// VmxRotatedQuad lane by lane (vfmadd = the fused multiply-add, roundps = nearbyint, blendv = the selects; the same
-// operations in the same order, so the same bits), the positions (stride 16) transposed in, the vertices (x, y, z, 1.0f)
-// transposed out. hw / hh: the four particles' half extents. Returns false, having written nothing, when a vertex would
-// be NaN: the caller then makes the four particles with the scalar code (a NaN's payload is the library's there).
-// Needs g_hasFma (FMA3 and SSE4.1).
-PTANK_INLINE bool VmxRotatedQuads4(QuadVertex* v, const uint8_t* positions, const uint8_t* rotations, __m128 hw, __m128 hh,
-                                   const InstanceData* inst) {
-    const __m128 zero = _mm_setzero_ps();
-    const __m128 negZero = _mm_set1_ps(-0.0f);
-    const __m128 sinA = _mm_set1_ps(kSinA);
-    const __m128 sinB = _mm_set1_ps(kSinB);
-    const __m128 sinBNeg = _mm_set1_ps(kSinBNeg);
+// VmxRotatedQuad lane by lane (hardware FMA, nearbyint, ordered selects; the same operations in the same order, so the
+// same bits), the positions (stride 16) transposed in, the vertices (x, y, z, 1.0f) transposed out. hw / hh: the four
+// particles' half extents. Returns false, having written nothing, when a vertex would be NaN: the caller then makes the
+// four particles with the scalar code (a NaN's payload is the library's there).
+PTANK_INLINE bool VmxRotatedQuads4(QuadVertex* v, const uint8_t* positions, const uint8_t* rotations,
+                                   dotd::simd::F32x4 hw, dotd::simd::F32x4 hh, const InstanceData* inst) {
+    using namespace dotd::simd;
+    const F32x4 zero = Zero4();
+    const F32x4 negZero = Splat4(-0.0f);
+    const F32x4 sinA = Splat4(kSinA);
+    const F32x4 sinB = Splat4(kSinB);
+    const F32x4 sinBNeg = Splat4(kSinBNeg);
     // VmxSinCosLane
-    const __m128 rot = _mm_loadu_ps(reinterpret_cast<const float*>(rotations));
-    const __m128 n = _mm_round_ps(_mm_fmadd_ps(rot, _mm_set1_ps(kInv2Pi), zero), _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC);
-    const __m128 x = _mm_fmadd_ps(n, _mm_set1_ps(kMinus2Pi), rot);
-    __m128 cx = _mm_add_ps(x, _mm_set1_ps(kHalfPi));
-    const __m128 wrapped = _mm_add_ps(cx, _mm_set1_ps(kMinus2Pi));
-    const __m128 sNeg = _mm_fmadd_ps(x, _mm_fmadd_ps(x, sinB, sinA), zero);
-    const __m128 sPos = _mm_fmadd_ps(x, _mm_fmadd_ps(x, sinBNeg, sinA), zero);
-    const __m128 sn = _mm_blendv_ps(sPos, sNeg, _mm_cmpge_ps(zero, x));             // (0.0f >= x) ? sNeg : sPos
-    cx = _mm_blendv_ps(cx, wrapped, _mm_cmpge_ps(cx, _mm_set1_ps(kPi)));          // if (cx >= kPi) cx = wrapped
-    const __m128 cNeg = _mm_fmadd_ps(cx, _mm_fmadd_ps(cx, sinB, sinA), zero);
-    const __m128 cPos = _mm_fmadd_ps(cx, _mm_fmadd_ps(cx, sinBNeg, sinA), zero);
-    const __m128 cs = _mm_blendv_ps(cPos, cNeg, _mm_cmpge_ps(zero, cx));            // (0.0f >= cx) ? cNeg : cPos
+    const F32x4 rot = Load4(reinterpret_cast<const float*>(rotations));
+    const F32x4 n = NearbyInt4(Fmadd4(rot, Splat4(kInv2Pi), zero));
+    const F32x4 x = Fmadd4(n, Splat4(kMinus2Pi), rot);
+    F32x4 cx = Add4(x, Splat4(kHalfPi));
+    const F32x4 wrapped = Add4(cx, Splat4(kMinus2Pi));
+    const F32x4 sNeg = Fmadd4(x, Fmadd4(x, sinB, sinA), zero);
+    const F32x4 sPos = Fmadd4(x, Fmadd4(x, sinBNeg, sinA), zero);
+    const F32x4 sn = SelectGe4(zero, x, sNeg, sPos);          // (0.0f >= x) ? sNeg : sPos
+    cx = SelectGe4(cx, Splat4(kPi), wrapped, cx);              // if (cx >= kPi) cx = wrapped
+    const F32x4 cNeg = Fmadd4(cx, Fmadd4(cx, sinB, sinA), zero);
+    const F32x4 cPos = Fmadd4(cx, Fmadd4(cx, sinBNeg, sinA), zero);
+    const F32x4 cs = SelectGe4(zero, cx, cNeg, cPos);         // (0.0f >= cx) ? cNeg : cPos
     // The positions of the four particles as x, y, z vectors.
-    __m128 p0 = _mm_loadu_ps(reinterpret_cast<const float*>(positions));
-    __m128 p1 = _mm_loadu_ps(reinterpret_cast<const float*>(positions + 16));
-    __m128 p2 = _mm_loadu_ps(reinterpret_cast<const float*>(positions + 32));
-    __m128 p3 = _mm_loadu_ps(reinterpret_cast<const float*>(positions + 48));
-    _MM_TRANSPOSE4_PS(p0, p1, p2, p3);
-    const __m128 P[3] = {p0, p1, p2};
+    F32x4 p0 = Load4(reinterpret_cast<const float*>(positions));
+    F32x4 p1 = Load4(reinterpret_cast<const float*>(positions + 16));
+    F32x4 p2 = Load4(reinterpret_cast<const float*>(positions + 32));
+    F32x4 p3 = Load4(reinterpret_cast<const float*>(positions + 48));
+    Transpose4x4(p0, p1, p2, p3);
+    const F32x4 P[3] = {p0, p1, p2};
     // VmxRotatedQuad
-    __m128 out[4][3];
-    __m128 nan = zero;
+    F32x4 out[4][3];
+    Mask4 nan = ZeroMask4();
     for (int k = 0; k < 3; ++k) {
-        const __m128 right = _mm_set1_ps(inst->right[k]);
-        const __m128 up = _mm_set1_ps(inst->up[k]);
-        const __m128 sR = _mm_fmadd_ps(sn, right, zero);
-        const __m128 nsU = _mm_xor_ps(_mm_fmadd_ps(sn, up, negZero), negZero);  // Fnmsubs(s, up, 0.0f) = -fma(s, up, -0.0f)
-        const __m128 t1 = _mm_fmadd_ps(cs, up, sR);
-        const __m128 t2 = _mm_fmadd_ps(cs, right, nsU);
-        const __m128 A = _mm_fmadd_ps(t1, hh, zero);
-        const __m128 B = _mm_fmadd_ps(t2, hw, zero);
-        const __m128 ba = _mm_add_ps(B, A);
-        const __m128 amb = _mm_sub_ps(A, B);
-        const __m128 bma = _mm_sub_ps(B, A);
-        out[0][k] = _mm_sub_ps(P[k], ba);
-        out[1][k] = _mm_add_ps(P[k], bma);
-        out[2][k] = _mm_add_ps(P[k], ba);
-        out[3][k] = _mm_add_ps(P[k], amb);
-        for (int q = 0; q < 4; ++q) nan = _mm_or_ps(nan, _mm_cmpunord_ps(out[q][k], out[q][k]));
+        const F32x4 right = Splat4(inst->right[k]);
+        const F32x4 up = Splat4(inst->up[k]);
+        const F32x4 sR = Fmadd4(sn, right, zero);
+        const F32x4 nsU = FlipSign4(Fmadd4(sn, up, negZero));  // Fnmsubs(s, up, 0.0f) = -fma(s, up, -0.0f)
+        const F32x4 t1 = Fmadd4(cs, up, sR);
+        const F32x4 t2 = Fmadd4(cs, right, nsU);
+        const F32x4 A = Fmadd4(t1, hh, zero);
+        const F32x4 B = Fmadd4(t2, hw, zero);
+        const F32x4 ba = Add4(B, A);
+        const F32x4 amb = Sub4(A, B);
+        const F32x4 bma = Sub4(B, A);
+        out[0][k] = Sub4(P[k], ba);
+        out[1][k] = Add4(P[k], bma);
+        out[2][k] = Add4(P[k], ba);
+        out[3][k] = Add4(P[k], amb);
+        for (int q = 0; q < 4; ++q) nan = OrMask4(nan, NanMask4(out[q][k]));
     }
-    if (_mm_movemask_ps(nan) != 0) return false;
-    const __m128 one = _mm_set1_ps(kOne);
+    if (AnyMask4(nan)) return false;
+    const F32x4 one = Splat4(kOne);
     for (int q = 0; q < 4; ++q) {
-        __m128 a = out[q][0], b = out[q][1], c = out[q][2], w = one;
-        _MM_TRANSPOSE4_PS(a, b, c, w);  // a = (x, y, z, 1) of particle 0, b of particle 1, ...
-        _mm_storeu_ps(v[0 * 4 + q].pos, a);
-        _mm_storeu_ps(v[1 * 4 + q].pos, b);
-        _mm_storeu_ps(v[2 * 4 + q].pos, c);
-        _mm_storeu_ps(v[3 * 4 + q].pos, w);
+        F32x4 a = out[q][0], b = out[q][1], c = out[q][2], w = one;
+        Transpose4x4(a, b, c, w);  // a = (x, y, z, 1) of particle 0, b of particle 1, ...
+        Store4(v[0 * 4 + q].pos, a);
+        Store4(v[1 * 4 + q].pos, b);
+        Store4(v[2 * 4 + q].pos, c);
+        Store4(v[3 * 4 + q].pos, w);
     }
     return true;
 }
@@ -497,10 +498,10 @@ void InstancePosGlobalSizeRotateVmx(InstanceData* inst, int32_t count, const RpP
     const float hw = Fmadds(WordF(tank->renderC0[0]), kHalf, 0.0f);
     const float hh = Fmadds(WordF(tank->renderC0[1]), kHalf, 0.0f);
     int32_t i = 0;
-#if PTANK_X86
-    if (g_hasFma) {
-        const __m128 hw4 = _mm_set1_ps(hw);
-        const __m128 hh4 = _mm_set1_ps(hh);
+#if DOTD_SIMD_F32
+    if (dotd::simd::Available()) {
+        const dotd::simd::F32x4 hw4 = dotd::simd::Splat4(hw);
+        const dotd::simd::F32x4 hh4 = dotd::simd::Splat4(hh);
         for (; i + 4 <= count; i += 4) {
             if (VmxRotatedQuads4(&inst->vertices[i * 4], Elem(tank, kArrPosition, i, 16), Elem(tank, kArrRotate, i, 4), hw4,
                                  hh4, inst)) {
@@ -532,17 +533,18 @@ PTANK_INLINE void PerParticleSizeRotateVmxOne(InstanceData* inst, int32_t i, con
 }
 void InstancePosPerParticleSizeRotateVmx(InstanceData* inst, int32_t count, const RpPTankData* tank) {
     int32_t i = 0;
-#if PTANK_X86
-    if (g_hasFma) {
-        const __m128 zero = _mm_setzero_ps();
-        const __m128 half = _mm_set1_ps(kHalf);
+#if DOTD_SIMD_F32
+    if (dotd::simd::Available()) {
+        using namespace dotd::simd;
+        const F32x4 zero = Zero4();
+        const F32x4 half = Splat4(kHalf);
         for (; i + 4 <= count; i += 4) {
             // The sizes (w, h) of the four particles (stride 8) as w and h vectors, halved: fma(kHalf, size, 0) per lane.
             const uint8_t* s = Elem(tank, kArrSize, i, 8);
-            const __m128 s01 = _mm_loadu_ps(reinterpret_cast<const float*>(s));
-            const __m128 s23 = _mm_loadu_ps(reinterpret_cast<const float*>(s + 16));
-            const __m128 hw4 = _mm_fmadd_ps(half, _mm_shuffle_ps(s01, s23, _MM_SHUFFLE(2, 0, 2, 0)), zero);
-            const __m128 hh4 = _mm_fmadd_ps(half, _mm_shuffle_ps(s01, s23, _MM_SHUFFLE(3, 1, 3, 1)), zero);
+            F32x4 sw, sh;
+            LoadDeinterleave2x4(reinterpret_cast<const float*>(s), sw, sh);
+            const F32x4 hw4 = Fmadd4(half, sw, zero);
+            const F32x4 hh4 = Fmadd4(half, sh, zero);
             if (VmxRotatedQuads4(&inst->vertices[i * 4], Elem(tank, kArrPosition, i, 16), Elem(tank, kArrRotate, i, 4), hw4,
                                  hh4, inst)) {
                 continue;

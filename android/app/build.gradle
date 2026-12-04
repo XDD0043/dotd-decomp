@@ -1,0 +1,72 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = "com.dotd.game"
+    compileSdk = 35
+    ndkVersion = "27.3.13750724"
+
+    defaultConfig {
+        applicationId = "com.dotd.game"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1"
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_PLATFORM=android-26",
+                          "-DANDROID_STL=c++_static"
+                abiFilters "arm64-v8a"
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Keep game + FFmpeg fast even in debug APK builds (matching wasm Release perf).
+            externalNativeBuild {
+                cmake {
+                    arguments "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+                }
+            }
+        }
+        release {
+            minifyEnabled = false
+            // Sign release with debug key for easy local adb testing until a release keystore is configured.
+            signingConfig = signingConfigs.debug
+            // Reuse RelWithDebInfo CMake build (-O3 -flto=thin + unstripped obj/ symbols for simpleperf; APK .so is stripped).
+            externalNativeBuild {
+                cmake {
+                    arguments "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+                }
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            // Reuse SDL3's Java runtime directly from the thirdparty/SDL checkout.
+            java.srcDirs = [
+                'src/main/java',
+                '../../thirdparty/SDL/android-project/app/src/main/java'
+            ]
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file('../../CMakeLists.txt')
+            version = '3.31.6'
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}

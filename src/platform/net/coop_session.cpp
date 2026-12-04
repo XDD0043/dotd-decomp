@@ -25,6 +25,7 @@
 #include "platform/frame_loop.h"
 #include "platform/gfx/gpuprof.h"
 #include "platform/log.h"
+#include "platform/sdl/android_bridge.h"
 #include "platform/net/coop_protocol.h"
 #include "platform/net/coop_replay.h"
 #include "platform/net/coop_transport.h"
@@ -150,8 +151,17 @@ struct Session {
     uint8_t lastSwitchHz = 0;
     uint32_t lastAppliedSwitchFrame = 0;  // Guest dedup guard
     int slowWindows = 0;
-    int fastWindows = 0;
     int stepUpCooldownWindows = 0;
+    // Statistical convergence state (20 x 500 ms = 10 s sliding window + exponential backoff + 3-strike latch)
+    static constexpr int kStatWindowCount = 20;
+    std::array<int, kStatWindowCount> capSamples{};
+    std::array<int, kStatWindowCount> rttSamples{};
+    int statSampleCount = 0;
+    int statSampleCursor = 0;
+    int demotionsFrom240 = 0;
+    int demotionsFrom120 = 0;
+    int convergedMaxHz = 240;
+    int postBarrierGraceWindows = 0;  // skip demotions for 3 s after a level/sector load barrier
     Clock::time_point frameWorkStart = Clock::now();
     Clock::time_point fpsWindowStart = Clock::now();
     int64_t fpsWindowWorkUs = 0;
@@ -223,7 +233,10 @@ int ElapsedMs(Clock::time_point since) {
 }
 
 void UpdateTitle(const std::string& title) {
-    if (!g_sess.headless) dotd::platform::sdl::SetWindowTitle(title.c_str());
+    if (!g_sess.headless) {
+        dotd::platform::sdl::SetWindowTitle(title.c_str());
+        dotd::platform::android_bridge::NotifyCoopStatus(title.c_str());
+    }
 }
 
 void PumpHostEventsIfWindowed() {
@@ -276,18 +289,46 @@ const char* FpsModeName(Config::CoopFpsMode m) {
 
 bool ValidStepHz(int hz) { return hz == 30 || hz == 60 || hz == 120 || hz == 240; }
 
-void ScheduleRateSwitchHost(int newHz) {
+void ResetStatHistory() {
+    g_sess.statSampleCount = 0;
+    g_sess.statSampleCursor = 0;
+    g_sess.slowWindows = 0;
+}
+
+void ScheduleRateSwitchHost(int newHz, bool recordDemotion = false) {
     if (!g_sess.isHost || !ValidStepHz(newHz)) return;
     if (g_sess.pendingSwitchFrame != 0 || newHz == g_sess.currentHz.load(std::memory_order_relaxed)) return;
     const int curHz = g_sess.currentHz.load(std::memory_order_relaxed);
-    const uint32_t lead = std::max<uint32_t>(g_sess.delayFrames + 12u, static_cast<uint32_t>(curHz / 2));
+    // Step DOWN promptly (~delay + 8 frames, ~120 ms at 120 Hz) to stop slow-motion/audio stutter quickly;
+    // step UP with a generous lead window so both peers switch smoothly.
+    const uint32_t lead = (newHz < curHz)
+                              ? (g_sess.delayFrames + 8u)
+                              : std::max<uint32_t>(g_sess.delayFrames + 12u, static_cast<uint32_t>(curHz / 2));
     g_sess.pendingSwitchFrame = g_sess.simFrame + lead;
     g_sess.pendingSwitchHz = static_cast<uint8_t>(newHz);
     g_sess.lastSwitchFrame = g_sess.pendingSwitchFrame;
     g_sess.lastSwitchHz = g_sess.pendingSwitchHz;
-    g_sess.slowWindows = 0;
-    g_sess.fastWindows = 0;
-    if (newHz < curHz) g_sess.stepUpCooldownWindows = 10;  // 5 s cooldown before stepping back up
+    ResetStatHistory();
+    if (recordDemotion && newHz < curHz) {
+        if (curHz == 60) {
+            // Never permanently lock out 60 Hz (cutscenes / level loads can briefly dip to 30):
+            // just wait 5 s (10 windows) and recover as soon as steady 60 fps headroom returns.
+            g_sess.stepUpCooldownWindows = 10;
+        } else {
+            int demotions = 0;
+            if (curHz == 240) demotions = ++g_sess.demotionsFrom240;
+            else if (curHz == 120) demotions = ++g_sess.demotionsFrom120;
+            if (demotions >= 3) {
+                g_sess.convergedMaxHz = std::min(g_sess.convergedMaxHz, newHz);
+                g_sess.stepUpCooldownWindows = 0;
+                DOTD_LOG("coop: converged to <= %d Hz (%d Hz demoted %d times; locking out oscillation)",
+                         g_sess.convergedMaxHz, curHz, demotions);
+            } else {
+                // Exponential backoff for >60 Hz bonus tiers: 1st drop -> 15 s (30w), 2nd drop -> 60 s (120w)
+                g_sess.stepUpCooldownWindows = (demotions == 1) ? 30 : 120;
+            }
+        }
+    }
     DOTD_LOG("coop: scheduling tick rate %d Hz -> %d Hz at frame %u (cur=%u)", curHz, newHz,
              g_sess.pendingSwitchFrame, g_sess.simFrame);
 }
@@ -317,65 +358,100 @@ void EvaluateDynamicRateShift() {
         return;
     }
     if (g_sess.simFrame < 180 || g_sess.pendingSwitchFrame != 0 || g_sess.inLoadBarrier) return;
+    if (g_sess.postBarrierGraceWindows > 0) {
+        --g_sess.postBarrierGraceWindows;
+        g_sess.slowWindows = 0;
+        return;
+    }
     if (g_sess.stepUpCooldownWindows > 0) --g_sess.stepUpCooldownWindows;
 
     const int curHz = g_sess.currentHz.load(std::memory_order_relaxed);
-    const int maxAllowedHz = (g_sess.fpsMode == Config::CoopFpsMode::kDynamic240)
-                                 ? 240
-                                 : ((g_sess.fpsMode == Config::CoopFpsMode::kDynamic120) ? 120 : 60);
+    const int modeMaxHz = (g_sess.fpsMode == Config::CoopFpsMode::kDynamic240)
+                              ? 240
+                              : ((g_sess.fpsMode == Config::CoopFpsMode::kDynamic120) ? 120 : 60);
+    const int maxAllowedHz = std::min(modeMaxHz, g_sess.convergedMaxHz);
     const int minDisplayed = std::min(g_sess.localFps.load(std::memory_order_relaxed),
                                       g_sess.remoteFps.load(std::memory_order_relaxed));
     const int minCap = std::min(g_sess.localCapFps.load(std::memory_order_relaxed),
                                 g_sess.remoteCapFps.load(std::memory_order_relaxed));
     const int rtt = g_sess.rttMs.load(std::memory_order_relaxed);
+
+    // Record into 10-second sliding statistical window (20 x 500 ms).
+    g_sess.capSamples[g_sess.statSampleCursor] = minCap;
+    g_sess.rttSamples[g_sess.statSampleCursor] = rtt;
+    g_sess.statSampleCursor = (g_sess.statSampleCursor + 1) % Session::kStatWindowCount;
+    if (g_sess.statSampleCount < Session::kStatWindowCount) ++g_sess.statSampleCount;
+
     // Realistic RTT budgets accounting for jitter + browser rAF quantization:
     //   60 Hz:  delay * 20 ms - 10 ms  (delay=3 -> 50 ms, delay=4 -> 70 ms, delay=8 -> 150 ms)
     //   120 Hz: delay * 8 ms - 10 ms on web (delay * 10 - 15 native)
     //   240 Hz: delay * 5 ms - 8 ms
-    const bool canNet60 = (rtt <= static_cast<int>(g_sess.delayFrames) * 20 - 10);
+    const int net60Max = static_cast<int>(g_sess.delayFrames) * 20 - 10;
 #ifdef __EMSCRIPTEN__
-    const bool canNet120 = (rtt <= static_cast<int>(g_sess.delayFrames) * 8 - 10);
+    const int net120Max = static_cast<int>(g_sess.delayFrames) * 8 - 10;
 #else
-    const bool canNet120 = (rtt <= static_cast<int>(g_sess.delayFrames) * 10 - 15);
+    const int net120Max = static_cast<int>(g_sess.delayFrames) * 10 - 15;
 #endif
-    const bool canNet240 = (rtt <= static_cast<int>(g_sess.delayFrames) * 5 - 8);
+    const int net240Max = static_cast<int>(g_sess.delayFrames) * 5 - 8;
 
-    // Step DOWN after 2.5 s (5 consecutive 500 ms windows) of sustained slowdown or high RTT.
-    if (curHz == 240 && (minDisplayed < 210 || minCap < 230 || !canNet240)) {
-        g_sess.fastWindows = 0;
-        if (++g_sess.slowWindows >= 5) ScheduleRateSwitchHost(120);
+    // Fast Step DOWN: protect audio & smoothness immediately (0.5 s sharp dip, 1.0 s mild dip).
+    if (curHz == 240 && (minDisplayed < 215 || minCap < 230 || rtt > net240Max)) {
+        const int need = (minDisplayed < 200) ? 1 : 2;
+        if (++g_sess.slowWindows >= need) ScheduleRateSwitchHost(120, /*recordDemotion=*/true);
         return;
     }
-    if (curHz == 120 && (minDisplayed < 100 || minCap < 115 || !canNet120)) {
-        g_sess.fastWindows = 0;
-        if (++g_sess.slowWindows >= 5) ScheduleRateSwitchHost(60);
+    if (curHz == 120 && (minDisplayed < 108 || minCap < 116 || rtt > net120Max)) {
+        const int need = (minDisplayed < 102) ? 1 : 2;
+        if (++g_sess.slowWindows >= need) ScheduleRateSwitchHost(60, /*recordDemotion=*/true);
         return;
     }
     if (curHz == 60 && (minDisplayed < 46 || (minDisplayed < 52 && minCap < 56))) {
-        g_sess.fastWindows = 0;
-        if (++g_sess.slowWindows >= 5) ScheduleRateSwitchHost(30);
+        const int need = (minDisplayed < 42) ? 2 : 3;
+        if (++g_sess.slowWindows >= need) ScheduleRateSwitchHost(30, /*recordDemotion=*/true);
         return;
     }
     g_sess.slowWindows = 0;
 
-    // Step UP after 5.0 s (10 consecutive 500 ms windows) of clear CPU/GPU + display + network headroom.
-    if (g_sess.stepUpCooldownWindows > 0) {
-        g_sess.fastWindows = 0;
+    // Statistical Step UP:
+    // - Recovering 30 -> 60 needs only 5 s (10 samples) of steady headroom so cutscenes/loads never trap you at 30.
+    // - Promoting > 60 Hz (60 -> 120 -> 240) requires a full 10 s (20 samples) of P10 CPU+GPU floor & P90 RTT.
+    if (g_sess.stepUpCooldownWindows > 0) return;
+
+    if (curHz == 30 && maxAllowedHz >= 60 && g_sess.statSampleCount >= 10) {
+        const int n = g_sess.statSampleCount;
+        std::array<int, Session::kStatWindowCount> sortedCap{};
+        std::array<int, Session::kStatWindowCount> sortedRtt{};
+        for (int i = 0; i < n; ++i) {
+            sortedCap[i] = g_sess.capSamples[i];
+            sortedRtt[i] = g_sess.rttSamples[i];
+        }
+        std::sort(sortedCap.begin(), sortedCap.begin() + n);
+        std::sort(sortedRtt.begin(), sortedRtt.begin() + n);
+        const int p10Cap = sortedCap[1];
+        const int p90Rtt = sortedRtt[n - 2];
+        if (p10Cap >= 58 && p90Rtt <= net60Max) ScheduleRateSwitchHost(60);
         return;
     }
-    if (curHz == 30 && minCap >= 58 && canNet60) {
-        if (++g_sess.fastWindows >= 10) ScheduleRateSwitchHost(60);
+
+    if (g_sess.statSampleCount < Session::kStatWindowCount) return;
+
+    std::array<int, Session::kStatWindowCount> sortedCap = g_sess.capSamples;
+    std::array<int, Session::kStatWindowCount> sortedRtt = g_sess.rttSamples;
+    std::sort(sortedCap.begin(), sortedCap.end());
+    std::sort(sortedRtt.begin(), sortedRtt.end());
+    const int p10Cap = sortedCap[1];                              // 10th-percentile headroom floor (ignores 1 outlier)
+    const int p90Rtt = sortedRtt[Session::kStatWindowCount - 2];  // 90th-percentile RTT ceiling
+
+    if (curHz == 60 && maxAllowedHz >= 120) {
+        const int reqCap = 150 + g_sess.demotionsFrom120 * 15;
+        if (p10Cap >= reqCap && p90Rtt <= net120Max) ScheduleRateSwitchHost(120);
         return;
     }
-    if (curHz == 60 && maxAllowedHz >= 120 && minCap >= 145 && canNet120) {
-        if (++g_sess.fastWindows >= 10) ScheduleRateSwitchHost(120);
+    if (curHz == 120 && maxAllowedHz >= 240) {
+        const int reqCap = 270 + g_sess.demotionsFrom240 * 20;
+        if (p10Cap >= reqCap && p90Rtt <= net240Max) ScheduleRateSwitchHost(240);
         return;
     }
-    if (curHz == 120 && maxAllowedHz >= 240 && minCap >= 270 && canNet240) {
-        if (++g_sess.fastWindows >= 10) ScheduleRateSwitchHost(240);
-        return;
-    }
-    g_sess.fastWindows = 0;
 }
 
 void StoreInput(std::array<InputSlot, kInputRingSize>& ring, uint32_t frame, const net::CompactPad& pad) {
@@ -722,6 +798,7 @@ void OnCoopExitEvent(uint64_t status, uint64_t, void*) {
 
 void OnWebRtcRoomReady(const std::string& code) {
     g_sess.roomCode = code;
+    dotd::platform::android_bridge::NotifyCoopRoomCode(code.c_str());
     UpdateTitle("Dawn of the Dragon - Co-op Host | ROOM CODE: " + code + " (waiting for Partner...)");
 }
 
@@ -1162,9 +1239,12 @@ bool InitAndHandshake(Config& cfg, bool headless) {
     g_sess.lastSwitchFrame = 0;
     g_sess.lastSwitchHz = 0;
     g_sess.lastAppliedSwitchFrame = 0;
-    g_sess.slowWindows = 0;
-    g_sess.fastWindows = 0;
+    ResetStatHistory();
     g_sess.stepUpCooldownWindows = 0;
+    g_sess.demotionsFrom240 = 0;
+    g_sess.demotionsFrom120 = 0;
+    g_sess.convergedMaxHz = 240;
+    g_sess.postBarrierGraceWindows = 0;
     g_sess.rttMs.store(0, std::memory_order_relaxed);
     g_sess.localFps.store(hostInitHz, std::memory_order_relaxed);
     g_sess.remoteFps.store(hostInitHz, std::memory_order_relaxed);
@@ -1730,6 +1810,9 @@ void AfterFrame() {
 void OnDeterministicRequestCompleted() {
     if (!IsLiveCoop() || g_sess.inLoadBarrier) return;
     g_sess.frameHadLoadBarrier = true;
+    // Ignore shader/streaming warmup hiccups for 3 s (6 x 500 ms) after any level/sector load.
+    g_sess.postBarrierGraceWindows = 6;
+    g_sess.slowWindows = 0;
     const uint32_t myBarrier = ++g_sess.barrierSeq;
 
     net::LoadBarrierPacket pkt = {};
@@ -1830,9 +1913,12 @@ bool BeginHandshakeNonBlocking(Config& cfg, bool headless) {
     g_sess.lastSwitchFrame = 0;
     g_sess.lastSwitchHz = 0;
     g_sess.lastAppliedSwitchFrame = 0;
-    g_sess.slowWindows = 0;
-    g_sess.fastWindows = 0;
+    ResetStatHistory();
     g_sess.stepUpCooldownWindows = 0;
+    g_sess.demotionsFrom240 = 0;
+    g_sess.demotionsFrom120 = 0;
+    g_sess.convergedMaxHz = 240;
+    g_sess.postBarrierGraceWindows = 0;
     g_sess.rttMs.store(0, std::memory_order_relaxed);
     g_sess.localFps.store(hostInitHz, std::memory_order_relaxed);
     g_sess.remoteFps.store(hostInitHz, std::memory_order_relaxed);

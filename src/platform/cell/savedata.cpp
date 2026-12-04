@@ -17,6 +17,9 @@
 
 #include "platform/cell/msgdialog.h"
 #include "platform/log.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -29,6 +32,11 @@ std::string DefaultRoot() {
     if (const char* env = std::getenv("DOTD_SAVEDATA_DIR")) {
         if (*env != 0) return env;
     }
+#ifdef __ANDROID__
+    if (const char* intPath = SDL_GetAndroidInternalStoragePath()) {
+        if (*intPath != 0) return (fs::path(intPath) / "savedata").string();
+    }
+#endif
     if (const char* local = std::getenv("LOCALAPPDATA")) {
         if (*local != 0) return (fs::path(local) / "dotd" / "savedata").string();
     }

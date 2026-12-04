@@ -4,7 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <utility>
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
 #include <mutex>
 #include <set>
 #endif
@@ -144,7 +144,7 @@ uint32_t MakeImageTexture(const RasterTexture& t) {
 
 }  // namespace
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
 namespace {
 // The web build's list of the textures that exist (MakeRasterTexturesAhead); the loader thread makes textures too.
 std::mutex g_allMutex;
@@ -154,7 +154,7 @@ std::set<RasterTexture*> g_all;
 
 RasterTexture* GenRasterTexture() {
     RasterTexture* texture = new RasterTexture();
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     std::lock_guard<std::mutex> lock(g_allMutex);
     g_all.insert(texture);
 #endif
@@ -163,7 +163,7 @@ RasterTexture* GenRasterTexture() {
 
 void DeleteRasterTexture(RasterTexture* texture) {
     if (texture == nullptr) return;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     {
         std::lock_guard<std::mutex> lock(g_allMutex);
         g_all.erase(texture);
@@ -302,7 +302,7 @@ void RasterTextureSetMaxLod(RasterTexture* texture, float lod) {
 }
 
 int MakeRasterTexturesAhead() {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (!IsReady()) return 0;
     const auto start = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(g_allMutex);

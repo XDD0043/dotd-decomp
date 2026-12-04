@@ -25,6 +25,9 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#elif defined(__ANDROID__)
+#include <SDL3/SDL_system.h>
+#include <jni.h>
 #endif
 
 #if !defined(__EMSCRIPTEN__) && defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC
@@ -223,6 +226,57 @@ bool HttpJsonRequest(const std::string& method, const std::string& fullUrl, cons
     WinHttpCloseHandle(hSession);
     return ok != FALSE;
 }
+#elif defined(__ANDROID__)
+// Android HTTPS signaling helper: calls DotdActivity.httpJsonRequest(method, url, body) over JNI so we automatically
+// inherit Android's system CA bundle, TLS 1.3, and network routing without extra C++ HTTP libraries.
+bool HttpJsonRequest(const std::string& method, const std::string& fullUrl, const std::string& reqBody,
+                     int* outStatus, std::string* outBody) {
+    *outStatus = 0;
+    outBody->clear();
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return false;
+    jclass cls = env->GetObjectClass(activity);
+    if (!cls) {
+        env->DeleteLocalRef(activity);
+        return false;
+    }
+    jmethodID mid = env->GetStaticMethodID(cls, "httpJsonRequest",
+                                           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    if (!mid) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+        return false;
+    }
+    jstring jMethod = env->NewStringUTF(method.c_str());
+    jstring jUrl = env->NewStringUTF(fullUrl.c_str());
+    jstring jBody = env->NewStringUTF(reqBody.c_str());
+    jstring jRes = static_cast<jstring>(env->CallStaticObjectMethod(cls, mid, jMethod, jUrl, jBody));
+    bool ok = false;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    } else if (jRes) {
+        const char* utf = env->GetStringUTFChars(jRes, nullptr);
+        if (utf) {
+            const std::string raw(utf);
+            env->ReleaseStringUTFChars(jRes, utf);
+            const size_t nl = raw.find('\n');
+            if (nl != std::string::npos) {
+                *outStatus = std::atoi(raw.substr(0, nl).c_str());
+                *outBody = raw.substr(nl + 1);
+                ok = (*outStatus > 0);
+            }
+        }
+        env->DeleteLocalRef(jRes);
+    }
+    env->DeleteLocalRef(jMethod);
+    env->DeleteLocalRef(jUrl);
+    env->DeleteLocalRef(jBody);
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return ok;
+}
 #endif
 
 #ifdef __EMSCRIPTEN__
@@ -290,7 +344,7 @@ bool WebRtcTransport::ConnectHost(const std::string& signalUrl, const std::strin
     m_impl->open.store(ready, std::memory_order_release);
     if (!ready) DOTD_LOG("coop/webrtc: browser DataChannel is not open (host via the page's Co-op panel first)");
     return ready;
-#elif defined(_WIN32) && defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC
+#elif (defined(_WIN32) || defined(__ANDROID__)) && defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC
     const std::string base = TrimTrailingSlash(signalUrl);
     if (base.empty()) {
         DOTD_LOG("coop/webrtc: ERROR: no signaling URL configured (--coop-signal or coop_signal_url in dotd.ini)");
@@ -485,7 +539,7 @@ bool WebRtcTransport::ConnectGuest(const std::string& signalUrl, const std::stri
     m_impl->open.store(ready, std::memory_order_release);
     if (!ready) DOTD_LOG("coop/webrtc: browser DataChannel is not open (join via the page's Co-op panel first)");
     return ready;
-#elif defined(_WIN32) && defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC
+#elif (defined(_WIN32) || defined(__ANDROID__)) && defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC
     const std::string base = TrimTrailingSlash(signalUrl);
     if (base.empty() || roomCode.empty()) {
         DOTD_LOG("coop/webrtc: ERROR: signaling URL and Room Code are required to join");

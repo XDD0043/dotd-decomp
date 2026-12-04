@@ -419,13 +419,49 @@ self.onmessage = async (event) => {
   try {
     if (message.type === 'init') {
       base = message.base;
-      manifest = await (await fetch(base + 'manifest.json', {cache: 'no-store'})).json();
+      const response = await fetch(base + 'manifest.json', {cache: 'no-store'});
+      if (!response.ok) throw new Error('HTTP ' + response.status + ' for manifest.json');
+      manifest = await response.json();
       for (const path of Object.keys(manifest.files)) lowerPaths.set(path.toLowerCase(), path);
       storyPaths = Object.keys(manifest.files).filter(
           (path) => manifest.files[path].store && /\.VID$/i.test(path) && manifest.files[path + '.A01']).sort();
       folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(FOLDER, {create: true});
+      const existing = [];
       for await (const name of folder.keys()) {
+        existing.push(name);
         if (name.endsWith('.ok')) have.add(name.slice(0, -3));
+      }
+      // Build the allow-list of every content hash referenced by the current manifest.
+      const wanted = new Set();
+      for (const entry of Object.values(manifest.files)) {
+        if (entry.blob) wanted.add(entry.blob);
+        if (entry.store) wanted.add(entry.store);
+        if (entry.delta && entry.delta.base) wanted.add(entry.delta.base);
+      }
+      // Only prune inside OPFS "dotd-blob" (completely separate from IndexedDB saves) when the manifest is a valid
+      // v2 DotD manifest. Only remove entries matching our 20-hex SHA-1 naming that are either no longer referenced
+      // by the manifest (e.g. re-encoded media / updated pack) or incomplete leftovers without a ".ok" marker.
+      if (manifest.version === 2 && wanted.size > 0 && lowerPaths.has('game.kp3')) {
+        let removedFiles = 0, removedBytes = 0;
+        for (const name of existing) {
+          if (!/^[0-9a-f]{20}(\.ok)?$/.test(name)) continue;
+          const isMarker = name.endsWith('.ok');
+          const id = isMarker ? name.slice(0, -3) : name;
+          const stale = !wanted.has(id);
+          const partial = !isMarker && !have.has(id);
+          if (!stale && !partial) continue;
+          if (!isMarker) {
+            try { removedBytes += (await (await folder.getFileHandle(name)).getFile()).size; } catch (_) {}
+          }
+          try {
+            await folder.removeEntry(name);
+            ++removedFiles;
+          } catch (_) {}
+          if (stale) have.delete(id);
+        }
+        if (removedFiles > 0) {
+          log('removed ' + removedFiles + ' old/incomplete cache file(s), ' + (removedBytes / 1048576).toFixed(1) + ' MB');
+        }
       }
       let stored = 0;
       const blobs = new Set();

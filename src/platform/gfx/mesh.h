@@ -130,5 +130,12 @@ void GlDeleteVertexArray(uint32_t vao);
 // and sets only the ones that differ. A draw from a vertex array object with arrays enabled on some slots may leave
 // those slots' constants undefined (older GL wording): such a draw outside DrawMesh calls this with its slot mask.
 void ForgetVertexAttribDefaults(uint32_t slotMask);
+// Persistent ring-buffered dynamic VBO/IBO allocators (GL_EXT_buffer_storage; return nullptr when unavailable or full).
+void* AllocStreamRingVbo(size_t bytes, size_t alignment, uint32_t* outVbo, size_t* outOffset);
+void* AllocStreamRingIbo(size_t bytes, size_t alignment, uint32_t* outIbo, size_t* outOffset);
+// Hardware Variable Rate Shading (GL_QCOM_shading_rate): shadowed state + particle VRS rate helper.
+void GlShadingRate(uint32_t rate);
+uint32_t ParticleShadingRate();
+bool GlBlendAndNoDepthWrite();
 
 }  // namespace dotd::gfx

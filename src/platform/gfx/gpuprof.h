@@ -29,6 +29,7 @@ void EndStage(int stage);
 void NoteItem(int stage, const char* className);  // measured frames only: one item drawn by the stage
 void FrameEnd();                         // EndFrame, before the present
 bool Measuring();                        // this frame is measured
+int CurrentStage();                      // active render stage (0..22), or -1 outside a stage
 
 // Run-time settings (the page's GPU test): measure every `every` frames (0: off), skip the stages in `mask`.
 void SetMeasureEvery(int every);

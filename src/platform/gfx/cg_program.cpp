@@ -26,6 +26,9 @@
 #include "platform/hostfs.h"
 #include "platform/log.h"
 #include "platform/sdl/app.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace dotd::gfx::cg {
 namespace {
@@ -242,6 +245,11 @@ std::set<std::pair<int, std::string>> g_listEntries;         // what the file ho
 
 std::string DefaultVariantListPath() {
     namespace fs = std::filesystem;
+#ifdef __ANDROID__
+    if (const char* intPath = SDL_GetAndroidInternalStoragePath()) {
+        if (*intPath != 0) return (fs::path(intPath) / "cache" / "shader-variants.txt").string();
+    }
+#endif
     if (const char* local = std::getenv("LOCALAPPDATA")) {
         if (*local != 0) return (fs::path(local) / "dotd" / "cache" / "shader-variants.txt").string();
     }

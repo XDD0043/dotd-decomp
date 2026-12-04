@@ -11,6 +11,9 @@
 
 #include "platform/fps.h"
 #include "platform/log.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 namespace dotd::platform {
 
@@ -291,12 +294,25 @@ std::string ExeDirectory(const char* argv0) {
 bool LoadConfig(int argc, char** argv, Config& out) {
     Config c;
     g_warnings = 0;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     c.showFps = true;
 #endif
+#ifdef __ANDROID__
+    c.fullscreen = true;
+    c.fps = 0;  // match the display's native refresh rate (e.g. 120 Hz) unless dotd.ini / --fps caps it
+    const char* extPath = SDL_GetAndroidExternalStoragePath();
+    const char* intPath = SDL_GetAndroidInternalStoragePath();
+    bool readIni = false;
+    if (extPath != nullptr && *extPath != 0) readIni = ReadIni(std::string(extPath) + "/dotd.ini", c);
+    if (!readIni && intPath != nullptr && *intPath != 0) readIni = ReadIni(std::string(intPath) + "/dotd.ini", c);
+    if (!readIni) ReadIni("dotd.ini", c);
+    if (c.usrdir.empty() && extPath != nullptr && *extPath != 0) c.usrdir = std::string(extPath) + "/USRDIR";
+    if (c.saveDir.empty() && intPath != nullptr && *intPath != 0) c.saveDir = std::string(intPath) + "/savedata";
+#else
     if (!ReadIni("dotd.ini", c) && argc > 0) {
         ReadIni(ExeDirectory(argv[0]) + "dotd.ini", c);
     }
+#endif
     if (const char* env = std::getenv("DOTD_USRDIR")) {
         if (c.usrdir.empty()) c.usrdir = env;
     }

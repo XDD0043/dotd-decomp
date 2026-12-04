@@ -175,7 +175,7 @@ void Report() {
 }  // namespace
 
 void Init() {
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     if (const char* path = std::getenv("DOTD_VARIANT_STATS")) {
         g_variantFile = std::fopen(path, "w");
         if (const char* every = std::getenv("DOTD_VARIANT_STATS_EVERY")) g_variantEvery = std::max(1, std::atoi(every));
@@ -202,6 +202,12 @@ void Init() {
                       (std::strstr(opaque, "nopixels") ? kOpaqueNoPixels : 0) | (std::strstr(opaque, "noshading") ? kOpaqueNoShading : 0) |
                       (std::strstr(opaque, "tinytex") ? kOpaqueTinyTextures : 0));
     }
+#ifdef __ANDROID__
+    else {
+        // Near-to-far opaque sort pairs with DOTD_DISCARD_SPLIT so Adreno LRZ / Mali FPK rejects occluded walls early.
+        SetOpaqueMode(kOpaqueReverse);
+    }
+#endif
 }
 
 void SetSkipItems(int stage, uint32_t from, uint32_t to) {
@@ -248,6 +254,7 @@ uint32_t SkipMask() { return g_skip; }
 uint32_t StageItems(int stage) { return stage >= 0 && stage < kStages ? g_items[stage] : 0; }
 
 bool Measuring() { return g_measuring; }
+int CurrentStage() { return g_currentStage; }
 
 void FrameStart() {
     if (g_variantFile != nullptr) g_variantCounting = ++g_variantFrame % static_cast<uint32_t>(g_variantEvery) == 0;

@@ -554,12 +554,20 @@ void MeshShaderPassState::FillEnvMapCoefficients(float* dst) {
 
 // 0x000eecb0 MeshShaderPassState_FillUVTransformUniform_maybe (vt+0x98)
 void MeshShaderPassState::FillUvTransform(float* dst) {
-    const CMatrix34* m = KMaterial()->GetUVTransformMatrix();
+    CMaterial* material = KMaterial();
+    if (material == nullptr) return;
+    const CMatrix34* m = material->GetUVTransformMatrix();
     if (m != nullptr) FillUvRows(m, dst);
 }
 
-// 0x000eec20 MeshShaderPassState_FillDualUVTransformUniform_maybe (vt+0x9c): no null check in the original.
-void MeshShaderPassState::FillDualUvTransform(float* dst) { FillUvRows(KMaterial()->GetDualUVTransformMatrix(), dst); }
+// 0x000eec20 MeshShaderPassState_FillDualUVTransformUniform_maybe (vt+0x9c): null-guarded because dotd fills every
+// active GLSL uniform even when a particle/mesh material has no dual UV matrix.
+void MeshShaderPassState::FillDualUvTransform(float* dst) {
+    CMaterial* material = KMaterial();
+    if (material == nullptr) return;
+    const CMatrix34* m = material->GetDualUVTransformMatrix();
+    if (m != nullptr) FillUvRows(m, dst);
+}
 
 // 0x000eed48 MeshShaderPassState_FillViewPomHeightUniform_maybe (vt+0xa4): xyz zero, w the aux layer's parameter 8 for the modes 11 and 13.
 void MeshShaderPassState::FillViewPomHeight(float* dst) {
@@ -567,13 +575,16 @@ void MeshShaderPassState::FillViewPomHeight(float* dst) {
     CMaterial* material = KMaterial();
     if (material == nullptr) return;
     const uint32_t mode = (material->m_baProperties >> 3) & 0xf;
-    if (mode == 0xb || mode == 0xd) dst[3] = WordAsFloat(material->m_pAuxLayer->m_ui32Param8);
+    if ((mode == 0xb || mode == 0xd) && material->m_pAuxLayer != nullptr) {
+        dst[3] = WordAsFloat(material->m_pAuxLayer->m_ui32Param8);
+    }
 }
 
 // 0x000ef898 MeshShaderPassState_FillNormalParamUniform_maybe (vt+0xa8): the normal map parameters: from the material's property bits, or for
 // the modes 11 and 13 from the aux layer.
 void MeshShaderPassState::FillNormalParam(float* dst) {
     CMaterial* material = KMaterial();
+    if (material == nullptr) return;
     const uint32_t mode = (material->m_baProperties >> 3) & 0xf;
     if (mode != 0xd && mode != 0xb) {
         const uint32_t props = material->m_baProperties;

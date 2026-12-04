@@ -16,6 +16,7 @@
 #include "Renderware/rwcore/RwSList.h"
 #include "Renderware/rwcore/RwStream.h"
 #include "crt/ppc_ops.h"
+#include "crt/simd_f32.h"
 #include "crt/xsin.h"
 
 namespace {
@@ -42,21 +43,6 @@ inline float Ftz(float x) {
 // when the CPU has it.)
 inline float Maddfp(float a, float c, float b) { return Ftz(ppc::detail::FusedMulAdd(Ftz(a), Ftz(c), Ftz(b))); }
 inline float Addfp(float a, float b) { return Ftz(Ftz(a) + Ftz(b)); }
-
-#if DOTD_PPC_HW_FMA
-// PERF: the same two operations on the four lanes of a row at once (what the PS3's vmaddfp / vaddfp are). Each lane is
-// Maddfp / Addfp above: the inputs' and the result's denormals flushed, one rounding of a * c + b by VFMADD (IEEE
-// fusedMultiplyAdd, as std::fmaf). Only a NaN result's payload can differ from the library's, so RwMatrixMultiply
-// computes a product with a NaN lane again with the scalar code.
-inline __m128 Ftz4(__m128 x) {
-    const __m128i bits = _mm_castps_si128(x);
-    const __m128i tiny = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7f800000)), _mm_setzero_si128());
-    // an exponent field of 0: only the sign stays
-    return _mm_castsi128_ps(_mm_andnot_si128(_mm_and_si128(tiny, _mm_set1_epi32(0x7fffffff)), bits));
-}
-inline __m128 Maddfp4(__m128 a, __m128 c, __m128 b) { return Ftz4(_mm_fmadd_ps(Ftz4(a), Ftz4(c), Ftz4(b))); }
-inline __m128 Addfp4(__m128 a, __m128 b) { return Ftz4(_mm_add_ps(Ftz4(a), Ftz4(b))); }
-#endif
 }  // namespace vmx
 
 // ---- the matrix module globals (RWEngineInstance + [0xcf01bc]) --------------------------------
@@ -194,44 +180,14 @@ RwMatrix* RwMatrixUpdate(RwMatrix* m) {
     return m;
 }
 
-// 0x00759648 RwMatrixMultiply_maybe (VMX). Each output row i is
-//   splat(a_i.x) * b.right + 0, then + splat(a_i.y) * b.up, then + splat(a_i.z) * b.at (vmaddfp),
-// and the pos row adds b.pos (vaddfp). All four lanes are stored, so the output's flags/pad words get
-// the w-lane results; the flags are then overwritten with a.flags & b.flags (read after the stores).
-RwMatrix* RwMatrixMultiply(RwMatrix* out, const RwMatrix* a, const RwMatrix* b) {
-#if DOTD_PPC_HW_FMA
-    // PERF: the four lanes of each row in one register (vmx::Maddfp4 / Addfp4: the lanes' operations and their order are
-    // those of the scalar code below, so the bits are the same); a product with a NaN in it is left to the scalar code.
-    if (ppc::detail::g_hardwareFma) {
-        static_assert(sizeof(RwMatrix) == 64 && offsetof(RwMatrix, right) == 0 && offsetof(RwMatrix, flags) == 12 &&
-                          offsetof(RwMatrix, up) == 16 && offsetof(RwMatrix, pad1) == 28 && offsetof(RwMatrix, at) == 32 &&
-                          offsetof(RwMatrix, pad2) == 44 && offsetof(RwMatrix, pos) == 48 && offsetof(RwMatrix, pad3) == 60,
-                      "RwMatrix: four rows of x, y, z and a flags / pad word");
-        const float* af = &a->right.x;
-        const float* bf = &b->right.x;
-        // b's rows with their fourth words as floats (the flags and pads), a's elements splatted.
-        const __m128 b0 = _mm_loadu_ps(bf), b1 = _mm_loadu_ps(bf + 4), b2 = _mm_loadu_ps(bf + 8), b3 = _mm_loadu_ps(bf + 12);
-        __m128 rows[4];
-        for (int i = 0; i < 4; ++i) {
-            __m128 r = vmx::Maddfp4(_mm_set1_ps(af[i * 4 + 0]), b0, _mm_setzero_ps());
-            r = vmx::Maddfp4(b1, _mm_set1_ps(af[i * 4 + 1]), r);
-            r = vmx::Maddfp4(b2, _mm_set1_ps(af[i * 4 + 2]), r);
-            if (i == 3) r = vmx::Addfp4(r, b3);
-            rows[i] = r;
-        }
-        const __m128 nan = _mm_or_ps(_mm_or_ps(_mm_cmpunord_ps(rows[0], rows[0]), _mm_cmpunord_ps(rows[1], rows[1])),
-                                     _mm_or_ps(_mm_cmpunord_ps(rows[2], rows[2]), _mm_cmpunord_ps(rows[3], rows[3])));
-        if (_mm_movemask_ps(nan) == 0) {
-            float* of = &out->right.x;
-            _mm_storeu_ps(of, rows[0]);
-            _mm_storeu_ps(of + 4, rows[1]);
-            _mm_storeu_ps(of + 8, rows[2]);
-            _mm_storeu_ps(of + 12, rows[3]);
-            out->flags = a->flags & b->flags;  // read after the stores, as the scalar code below
-            return out;
-        }
-    }
+// Scalar fallback for RwMatrixMultiply (non-SIMD targets, or NaN lane so NaN payloads match std::fmaf).
+// Kept out-of-line so the SIMD fast path stays leaf/canary-free with zero stack-array overhead.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
 #endif
+RwMatrix* RwMatrixMultiplyScalar(RwMatrix* out, const RwMatrix* a, const RwMatrix* b) {
     float A[4][3];
     float B[4][4];
     const RwV3d* arows[4] = {&a->right, &a->up, &a->at, &a->pos};
@@ -266,6 +222,51 @@ RwMatrix* RwMatrixMultiply(RwMatrix* out, const RwMatrix* a, const RwMatrix* b) 
     }
     out->flags = a->flags & b->flags;
     return out;
+}
+
+// 0x00759648 RwMatrixMultiply_maybe (VMX). Each output row i is
+//   splat(a_i.x) * b.right + 0, then + splat(a_i.y) * b.up, then + splat(a_i.z) * b.at (vmaddfp),
+// and the pos row adds b.pos (vaddfp). All four lanes are stored, so the output's flags/pad words get
+// the w-lane results; the flags are then overwritten with a.flags & b.flags (read after the stores).
+RwMatrix* RwMatrixMultiply(RwMatrix* out, const RwMatrix* a, const RwMatrix* b) {
+#if DOTD_SIMD_F32
+    // PERF: the four lanes of each row in one register (exact same operations & order as RwMatrixMultiplyScalar, with
+    // redundant Ftz4 elided because Ftz(Ftz(x)) == Ftz(x) and Ftz(0.0f) == 0.0f); a NaN falls back to the scalar code.
+    if (dotd::simd::Available()) {
+        using namespace dotd::simd;
+        static_assert(sizeof(RwMatrix) == 64 && offsetof(RwMatrix, right) == 0 && offsetof(RwMatrix, flags) == 12 &&
+                          offsetof(RwMatrix, up) == 16 && offsetof(RwMatrix, pad1) == 28 && offsetof(RwMatrix, at) == 32 &&
+                          offsetof(RwMatrix, pad2) == 44 && offsetof(RwMatrix, pos) == 48 && offsetof(RwMatrix, pad3) == 60,
+                      "RwMatrix: four rows of x, y, z and a flags / pad word");
+        const float* af = &a->right.x;
+        const float* bf = &b->right.x;
+        // Pre-flush b's rows once (flags/pads in lane 3 are often denormals like 0x20003).
+        const F32x4 b0 = Ftz4(Load4(bf)), b1 = Ftz4(Load4(bf + 4));
+        const F32x4 b2 = Ftz4(Load4(bf + 8)), b3 = Ftz4(Load4(bf + 12));
+        const F32x4 zero = Zero4();
+        F32x4 rows[4];
+        for (int i = 0; i < 4; ++i) {
+            const F32x4 ai = Ftz4(Load4(af + i * 4));
+            F32x4 r = Ftz4(Fmadd4(SplatLane4<0>(ai), b0, zero));
+            r = Ftz4(Fmadd4(b1, SplatLane4<1>(ai), r));
+            r = Ftz4(Fmadd4(b2, SplatLane4<2>(ai), r));
+            if (i == 3) r = Ftz4(Add4(r, b3));
+            rows[i] = r;
+        }
+        const Mask4 nan = OrMask4(OrMask4(NanMask4(rows[0]), NanMask4(rows[1])),
+                                  OrMask4(NanMask4(rows[2]), NanMask4(rows[3])));
+        if (!AnyMask4(nan)) {
+            float* of = &out->right.x;
+            Store4(of, rows[0]);
+            Store4(of + 4, rows[1]);
+            Store4(of + 8, rows[2]);
+            Store4(of + 12, rows[3]);
+            out->flags = a->flags & b->flags;  // read after the stores, as the scalar code
+            return out;
+        }
+    }
+#endif
+    return RwMatrixMultiplyScalar(out, a, b);
 }
 
 // 0x00759190 RwMatrixTranslate

@@ -20,6 +20,7 @@
 #include "platform/gfx/perf.h"
 #include "platform/gfx/png.h"
 #include "platform/gfx/texture_transcode.h"
+#include "platform/gfx/touch_overlay.h"
 #include "platform/log.h"
 #include "platform/net/coop_session.h"
 #include "platform/sdl/app.h"
@@ -52,6 +53,21 @@ GLuint g_depthRb = 0;
 // screenshot. "Dirty": drawn into since the last resolve (BindCurrent).
 int g_msaaWanted = 0;    // the samples asked for (0 / 2 / 4 / 8 / 16)
 int g_msaaSamples = 0;   // the samples the surfaces have (0: none; the targets' own frame buffers are drawn into)
+int g_maxMsaaSamples = 0;
+bool g_msaaRenderToTex = false;  // GL_EXT_multisampled_render_to_texture (in-tile MSAA, zero resolve blit/RAM spill)
+bool g_directFbo0Allowed = false;       // DOTD_DIRECT_FBO0 (default on on Android): render Target 0 straight into FBO 0
+bool g_directFbo0 = false;              // true for the current frame when 1:1 native fullscreen, no FXAA, gamma == 1.0
+bool g_fbo0InvalidatedThisFrame = false;// invalidated FBO 0 color+depth+stencil on first bind this frame
+bool g_sceneDepthWritten = false;       // true once an offscreen screenShift==0 target writes g_depthRb, cleared by Target 0 depth clear
+bool g_discardSceneDepthAllowed = false;// DOTD_DISCARD_SCENE_DEPTH (default on on Android): invalidate 73.7 MB 4x MSAA depth before unbinding scene FBO
+bool g_capPostFxCopyAllowed = false;    // DOTD_CAP_POSTFX_COPY (default on on Android): cap pure-2D screenShift==0 post-FX copies (m_spaSharedRasters[0]) at base 720p
+bool g_blitCopyAllowed = false;         // DOTD_BLIT_COPY (default off on Android): hardware glBlitFramebuffer for 1:1 fullscreen render-target copies
+GLuint g_blitReadFbo = 0;               // single-sampled read FBO (GLES 3.0 forbids Y-flipped blits from multisampled FBOs)
+GLuint g_blitReadTex = 0;
+bool g_vrsSupported = false;            // GL_QCOM_shading_rate (Adreno hardware VRS)
+uint32_t g_particleVrsRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;  // DOTD_PARTICLE_VRS: 0/1x1, 2x1, 1x2, 2x2
+uint32_t g_shadingRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;      // shadowed current GL shading rate
+int g_needSceneDepthFrames = 0;         // >0 when Stage 16 distortion recently read g_depthRb (keeps depth intact)
 GLuint g_msFbo = 0;      // the internal target's multisampled surface
 GLuint g_msColor = 0;
 bool g_msDirty = false;
@@ -100,6 +116,104 @@ GLint g_imAlphaTest = -1;  // x: function (Compare, 7 = off), y: reference
 GLuint g_imVao = 0;
 GLuint g_imVbo = 0;
 GLuint g_imIbo = 0;
+GLuint g_imBoundVbo = 0;
+GLuint g_imBoundIbo = 0;
+size_t g_imAttribOffset = 0;
+
+// Persistent-mapped coherent ring buffers (GL_EXT_buffer_storage / GL 4.4) for zero-allocation per-frame streaming draws.
+// Both VBO and IBO rings advance on one shared slice/fence per frame (1 fence/frame, placed before SwapWindow and outside
+// perf::BeginQuery/EndQuery so GPU timer queries stay unperturbed).
+constexpr int kRingSlices = 4;
+int g_ringSlice = 0;
+GLsync g_ringFences[kRingSlices] = {};
+
+struct PersistentRing {
+    GLenum target = 0;
+    GLuint buffer = 0;
+    uint8_t* mapped = nullptr;
+    size_t sliceSize = 0;
+    size_t cursor = 0;
+
+    bool Init(GLenum bufTarget, size_t perSliceBytes) {
+        if (gl::glBufferStorageEXT == nullptr || gl::glMapBufferRange == nullptr ||
+            gl::glFenceSync == nullptr || gl::glClientWaitSync == nullptr || gl::glDeleteSync == nullptr) {
+            return false;
+        }
+        target = bufTarget;
+        sliceSize = perSliceBytes;
+        const size_t total = sliceSize * kRingSlices;
+        glGenBuffers(1, &buffer);
+        glBindBuffer(target, buffer);
+        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
+        gl::glBufferStorageEXT(target, static_cast<GLsizeiptr>(total), nullptr, flags);
+        void* ptr = gl::glMapBufferRange(target, 0, static_cast<GLsizeiptr>(total), flags);
+        glBindBuffer(target, 0);
+        if (ptr == nullptr) {
+            glDeleteBuffers(1, &buffer);
+            buffer = 0;
+            return false;
+        }
+        mapped = static_cast<uint8_t*>(ptr);
+        cursor = 0;
+        return true;
+    }
+
+    void* Alloc(size_t bytes, size_t align, size_t* outOffset) {
+        if (mapped == nullptr || bytes == 0) return nullptr;
+        const size_t a = align > 0 ? align : 1;
+        const size_t aligned = ((cursor + a - 1) / a) * a;
+        if (aligned + bytes > sliceSize) return nullptr;
+        const size_t totalOffset = static_cast<size_t>(g_ringSlice) * sliceSize + aligned;
+        cursor = aligned + bytes;
+        *outOffset = totalOffset;
+        return mapped + totalOffset;
+    }
+
+    void Destroy() {
+        if (buffer != 0) glDeleteBuffers(1, &buffer);
+        buffer = 0;
+        mapped = nullptr;
+        sliceSize = 0;
+        cursor = 0;
+    }
+};
+PersistentRing g_vboRing;
+PersistentRing g_iboRing;
+
+void DestroyRings() {
+    for (GLsync& f : g_ringFences) {
+        if (f != nullptr && gl::glDeleteSync != nullptr) gl::glDeleteSync(f);
+        f = nullptr;
+    }
+    g_ringSlice = 0;
+    g_vboRing.Destroy();
+    g_iboRing.Destroy();
+}
+
+void FenceRingSlice() {
+    if (g_vboRing.mapped == nullptr) return;
+    if (g_vboRing.cursor == 0 && g_iboRing.cursor == 0) return;
+    if (g_ringFences[g_ringSlice] != nullptr) {
+        gl::glDeleteSync(g_ringFences[g_ringSlice]);
+        g_ringFences[g_ringSlice] = nullptr;
+    }
+    g_ringFences[g_ringSlice] = gl::glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+}
+
+void AdvanceRingSlice() {
+    if (g_vboRing.mapped == nullptr) return;
+    g_ringSlice = (g_ringSlice + 1) % kRingSlices;
+    g_vboRing.cursor = 0;
+    g_iboRing.cursor = 0;
+    GLsync f = g_ringFences[g_ringSlice];
+    if (f != nullptr) {
+        if (gl::glClientWaitSync(f, 0, 0) == GL_TIMEOUT_EXPIRED) {
+            gl::glClientWaitSync(f, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+        }
+        gl::glDeleteSync(f);
+        g_ringFences[g_ringSlice] = nullptr;
+    }
+}
 float g_viewProj[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
 // Render targets (device.h): index + 1 is the id; a destroyed slot has fbo 0.
@@ -112,9 +226,15 @@ struct RenderTarget {
     // and follow the resolution scale; 0 shares the internal depth buffer. -1: any other size, its pixels as asked.
     int screenShift = -1;
     // Screen shift 0 under multisampling: the surface draws and clears go to, resolved into `texture` before it is read.
+    // Created lazily once the target receives a 3D mesh draw or depth clear/test, so pure 2D copy targets
+    // (such as CKPBuffer's bloom copy m_spaSharedRasters[0]) never allocate or resolve a 4x MSAA surface.
     GLuint msFbo = 0;
     GLuint msColor = 0;
     bool msDirty = false;
+    bool msaaImplicit = false;  // attached via glFramebufferTexture2DMultisampleEXT
+    bool needsFullRes = false;  // promoted to full g_width x g_height once target uses depth or 3D meshes
+    bool needsMsaa = false;
+    bool msaaFailed = false;
 };
 
 // A render target's screen shift (RenderTarget::screenShift) from the size the game asks for: the screen itself and
@@ -125,6 +245,28 @@ int ScreenShiftOf(int width, int height) {
         if (width == (g_baseWidth >> k) && height == (g_baseHeight >> k)) return k;
     }
     return -1;
+}
+
+// Pixels for a screen-relative render target (shift 0 = full scene copy/DOF at full resolution;
+// shift 1..3 = 1/2, 1/4, 1/8 Gaussian blur/bloom post-FX buffers). On Android, cap shift >= 1 (and pure-2D
+// shift 0 post-FX copy targets like m_spaSharedRasters[0] when capAtBase is true) at base 720p (g_baseWidth >> shift),
+// while shrinking naturally below 720p when fullW < g_baseWidth.
+void TargetPixelsForShift(int shift, int fullW, int fullH, int* outW, int* outH, bool capAtBase = false) {
+    int w = std::max(1, fullW >> shift);
+    int h = std::max(1, fullH >> shift);
+#ifdef __ANDROID__
+    if (shift >= 1 || (shift == 0 && capAtBase && g_capPostFxCopyAllowed)) {
+        w = std::min(w, std::max(1, g_baseWidth >> shift));
+        h = std::min(h, std::max(1, g_baseHeight >> shift));
+    }
+#else
+    if (shift == 0 && capAtBase && g_capPostFxCopyAllowed) {
+        w = std::min(w, std::max(1, g_baseWidth));
+        h = std::min(h, std::max(1, g_baseHeight));
+    }
+#endif
+    *outW = w;
+    *outH = h;
 }
 
 // The pixels of the internal target at the scale `scale` (rounded, at least 1).
@@ -271,6 +413,40 @@ void FlushActiveUnit() {
 }
 
 // Binds the frame buffer of the current target with its viewport. PERF: the binding is made by what draws or clears
+void RefreshDirectFbo0() {
+    g_directFbo0 = false;
+    if (!g_directFbo0Allowed || !g_ready || g_fxaa) return;
+    if (std::fabs(platform::GetVideoOutGamma() - 1.0f) >= 1e-4f) return;
+    int ww = 0, wh = 0;
+    platform::sdl::GetDrawableSize(&ww, &wh);
+    if (ww <= 0 || wh <= 0 || ww != g_width || wh != g_height) return;
+    int vw = ww, vh = ww * g_baseHeight / g_baseWidth;
+    if (vh > wh) {
+        vh = wh;
+        vw = wh * g_baseWidth / g_baseHeight;
+    }
+    if (vw == ww && vh == wh) g_directFbo0 = true;
+}
+
+// Called if Target 0 needs the shared 3D scene depth buffer (e.g. Stage 16 distortion meshes before Stage 17 clears depth)
+// or if something samples Target 0 as a texture while Direct-to-FBO-0 is active: copies FBO 0 into g_fbo seamlessly.
+void FallbackDirectFbo0ToOffscreen() {
+    if (!g_directFbo0) return;
+    g_needSceneDepthFrames = 60;
+    const GLuint dstFbo = g_msFbo != 0 ? g_msFbo : g_fbo;
+    if (g_fbo0InvalidatedThisFrame) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+        glBlitFramebuffer(0, 0, g_width, g_height, 0, 0, g_width, g_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (g_msFbo != 0) g_msDirty = true;
+        perf::Add(perf::kTargetBinds, 2);
+    }
+    g_directFbo0 = false;
+    GlBindFramebuffer(dstFbo);
+    g_boundFbo = dstFbo;
+    g_fboKnown = true;
+}
+
 // (DrawPrimitive, BindTarget, ClearTarget, DrawQuad, the video planes), not when the target is chosen: a camera's end
 // selects the internal target again and the next camera's begin often another one at once, and a frame buffer bound
 // without a draw into it is a switch for nothing (costly on tile-based GPUs).
@@ -286,6 +462,28 @@ void BindCurrent() {
         GlViewport(0, 0, t.width, t.height);
         return;
     }
+    if (g_directFbo0) {
+        // Before ending the offscreen 3D scene pass (m_pSceneColorRaster) to switch to FBO 0, discard its
+        // 4x MSAA depth+stencil attachment (73.7 MB at 3200x1440!) so Adreno GMEM never spills it to DRAM.
+        if (g_discardSceneDepthAllowed && g_sceneDepthWritten && g_needSceneDepthFrames == 0 &&
+            g_fboKnown && g_boundFbo != 0 && g_boundFbo != g_fbo && gl::glInvalidateFramebuffer != nullptr) {
+            for (const RenderTarget& t : g_targets) {
+                if (t.screenShift == 0 && (t.fbo == g_boundFbo || (t.msFbo != 0 && t.msFbo == g_boundFbo))) {
+                    static const GLenum kDepthStencil = GL_DEPTH_STENCIL_ATTACHMENT;
+                    gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &kDepthStencil);
+                    break;
+                }
+            }
+        }
+        GlBindFramebuffer(0);
+        if (!g_fbo0InvalidatedThisFrame && gl::glInvalidateFramebuffer != nullptr) {
+            static const GLenum kDefaultAtts[3] = {GL_COLOR, GL_DEPTH, GL_STENCIL};
+            gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, kDefaultAtts);
+        }
+        g_fbo0InvalidatedThisFrame = true;
+        GlViewport(0, 0, g_width, g_height);
+        return;
+    }
     if (g_msFbo != 0) {
         GlBindFramebuffer(g_msFbo);
         g_msDirty = true;
@@ -298,9 +496,11 @@ void BindCurrent() {
 // The draw target BindCurrent binds is a multisampled surface.
 bool CurrentTargetMultisampled() {
     if (g_currentTarget != 0 && g_currentTarget <= g_targets.size() && g_targets[g_currentTarget - 1].fbo != 0) {
-        return g_targets[g_currentTarget - 1].msFbo != 0;
+        const RenderTarget& t = g_targets[g_currentTarget - 1];
+        return t.msFbo != 0 || t.msaaImplicit;
     }
-    return g_msFbo != 0;
+    if (g_directFbo0) return false;
+    return g_msFbo != 0 || (g_msaaRenderToTex && g_msaaSamples > 0);
 }
 
 // Alpha-to-coverage for a draw now: +1 for a test that keeps the alpha above the reference, -1 for one that keeps it
@@ -312,10 +512,15 @@ int CoverageSign(bool blending, bool keepsAbove, bool keepsBelow) {
 
 // The colour of a multisampled surface into its texture's frame buffer (the driver averages the samples); the frame
 // buffer binding is left as it was. (A blit is not affected by the colour mask; the game never enables the scissor.)
-void ResolveSurface(GLuint msFbo, GLuint fbo, int width, int height) {
+void ResolveSurface(GLuint msFbo, GLuint fbo, int width, int height, bool discardSource = false) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, msFbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (discardSource && gl::glInvalidateFramebuffer != nullptr) {
+        // Tell tile-based GPUs (Adreno/Mali) not to write the MSAA renderbuffers out to RAM after resolving.
+        static const GLenum kMsAtts[2] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT};
+        gl::glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 2, kMsAtts);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, g_fboKnown ? g_boundFbo : 0);
     g_boundFbo = g_fboKnown ? g_boundFbo : 0;
     g_fboKnown = true;
@@ -323,9 +528,9 @@ void ResolveSurface(GLuint msFbo, GLuint fbo, int width, int height) {
 }
 
 // The internal target's picture in g_colorTex (and g_fbo) for whatever reads it next.
-void ResolveInternal() {
+void ResolveInternal(bool endOfFrame = false) {
     if (g_msFbo == 0 || !g_msDirty) return;
-    ResolveSurface(g_msFbo, g_fbo, g_width, g_height);
+    ResolveSurface(g_msFbo, g_fbo, g_width, g_height, endOfFrame);
     g_msDirty = false;
 }
 
@@ -359,29 +564,181 @@ bool MakeMsSurface(GLuint* fbo, GLuint* color, int width, int height, int sample
 // buffer (attachments of one frame buffer must have the same samples); without, the depth buffer is attached to them
 // again. False (and the single-sampled set-up back) when the driver cannot complete one. The pictures are lost (black
 // for a frame).
+bool MakeMsSurface(GLuint* fbo, GLuint* color, int width, int height, int samples);
+void SetDefaultSampler(GLint filter);
+
+// Lazily promotes a screen-shift-0 render target to full resolution (+ depth / MSAA) once it actually receives
+// 3D geometry or depth-tested rendering (skips pure 2D post-FX copy targets like m_spaSharedRasters[0]).
+void EnsureCurrentTargetMsaa() {
+    if (g_currentTarget == 0 || g_currentTarget > g_targets.size()) return;
+    RenderTarget& t = g_targets[g_currentTarget - 1];
+    if (t.fbo == 0 || t.screenShift != 0) return;
+    if (!t.needsFullRes) {
+        t.needsFullRes = true;
+        if (t.width != g_width || t.height != g_height) {
+            t.width = g_width;
+            t.height = g_height;
+            if (t.texture != 0 && t.texture == g_blitReadTex) g_blitReadTex = 0;
+            GlDeleteFramebuffer(t.fbo);
+            GlDeleteTexture(t.texture);
+            glGenTextures(1, &t.texture);
+            GlBindTexture2D(t.texture);
+            GlFlushActiveTexture();
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            SetDefaultSampler(GL_LINEAR);
+            glGenFramebuffers(1, &t.fbo);
+            GlBindFramebuffer(t.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        }
+        if (g_msaaSamples <= 0) {
+            GlBindFramebuffer(t.fbo);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_depthRb);
+        }
+    }
+    if (g_msaaSamples <= 0 || t.msFbo != 0 || t.msaaImplicit || t.msaaFailed) return;
+    t.needsMsaa = true;
+    if (g_msaaRenderToTex) {
+        // Recreate FBO + texture fresh before attaching glFramebufferTexture2DMultisampleEXT so Adreno resets UBWC state.
+        if (t.texture != 0 && t.texture == g_blitReadTex) g_blitReadTex = 0;
+        GlDeleteFramebuffer(t.fbo);
+        GlDeleteTexture(t.texture);
+        glGenTextures(1, &t.texture);
+        GlBindTexture2D(t.texture);
+        GlFlushActiveTexture();
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        SetDefaultSampler(GL_LINEAR);
+        glGenFramebuffers(1, &t.fbo);
+        GlBindFramebuffer(t.fbo);
+        gl::glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0, g_msaaSamples);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_depthRb);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            t.msaaImplicit = true;
+            return;
+        }
+        // Fallback if this attachment fails completeness: revert to single-sampled without depth.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+        DOTD_LOG("gfx: render target %dx%d: EXT_multisampled_render_to_texture %dx incomplete", t.width, t.height, g_msaaSamples);
+        t.msaaFailed = true;
+        return;
+    }
+    if (!MakeMsSurface(&t.msFbo, &t.msColor, t.width, t.height, g_msaaSamples)) {
+        DOTD_LOG("gfx: render target %dx%d: no %dx multisampled surface", t.width, t.height, g_msaaSamples);
+        DropMsSurface(&t.msFbo, &t.msColor);
+        t.msaaFailed = true;
+    }
+}
+
+// Recreates g_depthRb, g_fbo, g_colorTex, and every screenShift==0 target's FBO+texture with fresh GL handles.
+// On Qualcomm Adreno 7xx, switching an existing handle between glRenderbufferStorageMultisampleEXT /
+// glFramebufferTexture2DMultisampleEXT and single-sampled storage (or resizing it) corrupts UBWC/LRZ tile metadata.
+void RecreateScreen0Handles() {
+    if (g_depthRb != 0) glDeleteRenderbuffers(1, &g_depthRb);
+    glGenRenderbuffers(1, &g_depthRb);
+    if (g_fbo != 0) GlDeleteFramebuffer(g_fbo);
+    if (g_colorTex != 0) GlDeleteTexture(g_colorTex);
+    glGenTextures(1, &g_colorTex);
+    GlBindTexture2D(g_colorTex);
+    GlFlushActiveTexture();
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_width, g_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    SetDefaultSampler(GL_LINEAR);
+    glGenFramebuffers(1, &g_fbo);
+    for (RenderTarget& t : g_targets) {
+        if (t.fbo == 0 || t.screenShift != 0) continue;
+        if (t.texture != 0 && t.texture == g_blitReadTex) g_blitReadTex = 0;
+        GlDeleteFramebuffer(t.fbo);
+        GlDeleteTexture(t.texture);
+        glGenTextures(1, &t.texture);
+        GlBindTexture2D(t.texture);
+        GlFlushActiveTexture();
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        SetDefaultSampler(GL_LINEAR);
+        glGenFramebuffers(1, &t.fbo);
+    }
+}
+
 bool BuildSurfaces(int samples) {
     DropMsSurface(&g_msFbo, &g_msColor);
     g_msDirty = false;
     for (RenderTarget& t : g_targets) {
         DropMsSurface(&t.msFbo, &t.msColor);
         t.msDirty = false;
+        t.msaaImplicit = false;
+        t.msaaFailed = false;
     }
+    RecreateScreen0Handles();
+    // Mobile fast path: GL_EXT_multisampled_render_to_texture keeps 4x MSAA strictly in on-chip tile SRAM
+    // and resolves straight into the bound GL_TEXTURE_2D on tile writeout (zero MSAA color RAM, zero blit resolve).
+    if (samples > 0 && g_msaaRenderToTex) {
+        glBindRenderbuffer(GL_RENDERBUFFER, g_depthRb);
+        gl::glRenderbufferStorageMultisampleEXT(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, g_width, g_height);
+        GlBindFramebuffer(g_fbo);
+        gl::glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_colorTex, 0, samples);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_depthRb);
+        bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        if (ok) {
+            GlViewport(0, 0, g_width, g_height);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            GlDepthMask(true);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+        for (RenderTarget& t : g_targets) {
+            if (!ok) break;
+            if (t.fbo == 0 || t.screenShift != 0) continue;
+            GlBindFramebuffer(t.fbo);
+            if (t.needsMsaa) {
+                gl::glFramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0, samples);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_depthRb);
+                ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+                t.msaaImplicit = ok;
+            } else {
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+            }
+            if (ok) {
+                GlViewport(0, 0, t.width, t.height);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+        if (ok) return true;
+        DOTD_LOG("gfx: EXT_multisampled_render_to_texture %dx incomplete: falling back to explicit MSAA", samples);
+        g_msaaRenderToTex = false;
+        for (RenderTarget& t : g_targets) t.msaaImplicit = false;
+        RecreateScreen0Handles();
+    }
+
     glBindRenderbuffer(GL_RENDERBUFFER, g_depthRb);
     if (samples > 0) glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, g_width, g_height);
     else glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_width, g_height);
     const GLuint textureDepth = samples > 0 ? 0 : g_depthRb;
     GlBindFramebuffer(g_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_colorTex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, textureDepth);
+    GlViewport(0, 0, g_width, g_height);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    GlDepthMask(true);
+    glClear(GL_COLOR_BUFFER_BIT | (textureDepth ? (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) : 0));
     for (RenderTarget& t : g_targets) {
         if (t.fbo == 0 || t.screenShift != 0) continue;
         GlBindFramebuffer(t.fbo);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, textureDepth);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                  t.needsFullRes ? textureDepth : 0);
+        GlViewport(0, 0, t.width, t.height);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
     }
     if (samples <= 0) return true;
     bool ok = MakeMsSurface(&g_msFbo, &g_msColor, g_width, g_height, samples);
     for (RenderTarget& t : g_targets) {
         if (!ok) break;
-        if (t.fbo != 0 && t.screenShift == 0) ok = MakeMsSurface(&t.msFbo, &t.msColor, t.width, t.height, samples);
+        if (t.fbo != 0 && t.screenShift == 0 && t.needsMsaa)
+            ok = MakeMsSurface(&t.msFbo, &t.msColor, t.width, t.height, samples);
     }
     if (ok) return true;
     BuildSurfaces(0);
@@ -435,7 +792,11 @@ const char* kBlitFS =
     "      for (int x = 0; x < uTaps; ++x) c += texture(uTex, first + uTapStep * vec2(float(x), float(y)));\n"
     "    c /= float(uTaps * uTaps);\n"
     "  }\n"
-    "  oColor = vec4(pow(c.rgb, vec3(1.0 / uGamma)), 1.0);\n"
+    "  if (abs(uGamma - 1.0) < 1e-4) {\n"
+    "    oColor = vec4(c.rgb, 1.0);\n"
+    "  } else {\n"
+    "    oColor = vec4(pow(c.rgb, vec3(1.0 / uGamma)), 1.0);\n"
+    "  }\n"
     "}\n";
 
 // RenderWare Im3D / atomic geometry: vertex colour x colour scale x texture (RW's modulate).
@@ -669,12 +1030,20 @@ bool Init(int internalWidth, int internalHeight) {
     gpuprof::Init();
     // (WebGL2 names the same formats WEBGL_compressed_texture_s3tc.)
     g_s3tc = HasExtension("GL_EXT_texture_compression_s3tc") || HasExtension("GL_WEBGL_compressed_texture_s3tc");
-#ifdef __EMSCRIPTEN__
     {
-        // No S3TC (a phone): the DXT textures as ASTC 4x4 where the browser has it (texture_transcode.h).
+        GLint most = 0;
+        glGetIntegerv(GL_MAX_SAMPLES, &most);
+        g_maxMsaaSamples = static_cast<int>(most);
+        DOTD_LOG("gfx: GL_MAX_SAMPLES = %d", g_maxMsaaSamples);
+    }
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+    {
+        // No S3TC (a phone): the DXT textures as ASTC 4x4 where the driver/browser has it (texture_transcode.h).
         const char* astc = std::getenv("DOTD_ASTC");
         const bool wanted = astc == nullptr || std::strcmp(astc, "0") != 0;
-        const bool astcThere = HasExtension("GL_WEBGL_compressed_texture_astc") || HasExtension("GL_KHR_texture_compression_astc_ldr");
+        const bool astcThere = HasExtension("GL_WEBGL_compressed_texture_astc") ||
+                               HasExtension("GL_KHR_texture_compression_astc_ldr") ||
+                               HasExtension("GL_OES_texture_compression_astc_ldr");
         g_transcodeAstc = !g_s3tc && wanted && astcThere && AstcTranscodeReady();
         g_astcBench = g_s3tc && astc != nullptr && std::strcmp(astc, "bench") == 0 && AstcTranscodeReady();
         if (g_astcBench) {
@@ -686,6 +1055,18 @@ bool Init(int internalWidth, int internalHeight) {
                      g_transcodeAstc ? "as ASTC 4x4, transcoded on the loader thread"
                                      : !astcThere ? "as RGBA8 (no ASTC either)" : !wanted ? "as RGBA8 (DOTD_ASTC=0)"
                                                                                            : "as RGBA8 (no transcoder in this build)");
+        }
+    }
+#endif
+#ifdef __ANDROID__
+    {
+        const char* env = std::getenv("DOTD_MSAA_RTT");
+        const bool wantRtt = (env == nullptr || std::strcmp(env, "0") != 0);
+        g_msaaRenderToTex = wantRtt && HasExtension("GL_EXT_multisampled_render_to_texture") &&
+                            gl::glFramebufferTexture2DMultisampleEXT != nullptr &&
+                            gl::glRenderbufferStorageMultisampleEXT != nullptr;
+        if (g_msaaRenderToTex) {
+            DOTD_LOG("gfx: GL_EXT_multisampled_render_to_texture enabled (in-tile MSAA)");
         }
     }
 #endif
@@ -752,6 +1133,22 @@ bool Init(int internalWidth, int internalHeight) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
+    g_imBoundVbo = g_imVbo;
+    g_imBoundIbo = g_imIbo;
+    g_imAttribOffset = 0;
+    GlBindVertexArray(0);  // do not clobber g_imVao's GL_ELEMENT_ARRAY_BUFFER during g_iboRing.Init
+    {
+        const char* ringEnv = std::getenv("DOTD_RING_VBO");
+        const bool wantRing = (ringEnv == nullptr || std::strcmp(ringEnv, "0") != 0);
+        if (wantRing && HasExtension("GL_EXT_buffer_storage")) {
+            // 2304 KB/slice = 98,304 * sizeof(Vertex) (exact multiple of 24 and 4096); 4 slices = 9 MB VBO + 2 MB IBO.
+            if (g_vboRing.Init(GL_ARRAY_BUFFER, 2304 * 1024) && g_iboRing.Init(GL_ELEMENT_ARRAY_BUFFER, 512 * 1024)) {
+                DOTD_LOG("gfx: persistent ring VBO/IBO enabled (GL_EXT_buffer_storage coherent, 9 MB + 2 MB)");
+            } else {
+                DestroyRings();
+            }
+        }
+    }
     GlUseProgram(g_imProgram);
     glUniform1i(g_imTex, 0);  // the sampler's unit: set once
 
@@ -763,6 +1160,43 @@ bool Init(int internalWidth, int internalHeight) {
         const platform::Config& cfg = platform::GetConfig();
         g_alphaToCoverage = cfg.alphaToCoverage;
         if (cfg.msaa != 0 || cfg.fxaa) SetAntialiasing(cfg.msaa, cfg.fxaa);
+        const char* directEnv = std::getenv("DOTD_DIRECT_FBO0");
+        const char* discardDepthEnv = std::getenv("DOTD_DISCARD_SCENE_DEPTH");
+        const char* capPostFxEnv = std::getenv("DOTD_CAP_POSTFX_COPY");
+        const char* blitCopyEnv = std::getenv("DOTD_BLIT_COPY");
+#ifdef __ANDROID__
+        g_directFbo0Allowed = (directEnv == nullptr || std::strcmp(directEnv, "0") != 0);
+        g_discardSceneDepthAllowed = (discardDepthEnv == nullptr || std::strcmp(discardDepthEnv, "0") != 0);
+        g_capPostFxCopyAllowed = (capPostFxEnv == nullptr || std::strcmp(capPostFxEnv, "0") != 0);
+        // Hardware glBlitFramebuffer onto FBO 0 splits Adreno's GMEM tile pass before bloom/HUD (+0.25 ms wall); opt-in only.
+        g_blitCopyAllowed = (blitCopyEnv != nullptr && std::strcmp(blitCopyEnv, "1") == 0);
+#else
+        g_directFbo0Allowed = (directEnv != nullptr && std::strcmp(directEnv, "1") == 0);
+        g_discardSceneDepthAllowed = (discardDepthEnv != nullptr && std::strcmp(discardDepthEnv, "1") == 0);
+        g_capPostFxCopyAllowed = (capPostFxEnv != nullptr && std::strcmp(capPostFxEnv, "1") == 0);
+        g_blitCopyAllowed = (blitCopyEnv != nullptr && std::strcmp(blitCopyEnv, "1") == 0);
+#endif
+        RefreshDirectFbo0();
+        if (g_directFbo0Allowed || g_capPostFxCopyAllowed || g_blitCopyAllowed) {
+            DOTD_LOG("gfx: direct-to-FBO-0 %s, scene depth discard %s, post-FX copy cap %s, hw blit copy %s",
+                     g_directFbo0 ? "active" : "standby", g_discardSceneDepthAllowed ? "on" : "off",
+                     g_capPostFxCopyAllowed ? "720p" : "off", g_blitCopyAllowed ? "on" : "off");
+        }
+        g_vrsSupported = HasExtension("GL_QCOM_shading_rate") && gl::glShadingRateQCOM != nullptr;
+        g_shadingRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;
+        g_particleVrsRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;
+        if (g_vrsSupported) {
+            const char* vrsEnv = std::getenv("DOTD_PARTICLE_VRS");
+            const char* mode = vrsEnv != nullptr ? vrsEnv : "2x2";
+            if (std::strcmp(mode, "2x2") == 0) g_particleVrsRate = GL_SHADING_RATE_2X2_PIXELS_QCOM;
+            else if (std::strcmp(mode, "2x1") == 0) g_particleVrsRate = GL_SHADING_RATE_2X1_PIXELS_QCOM;
+            else if (std::strcmp(mode, "1x2") == 0) g_particleVrsRate = GL_SHADING_RATE_1X2_PIXELS_QCOM;
+            else g_particleVrsRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;
+            DOTD_LOG("gfx: GL_QCOM_shading_rate particle VRS %s",
+                     g_particleVrsRate == GL_SHADING_RATE_2X2_PIXELS_QCOM ? "2x2" :
+                     g_particleVrsRate == GL_SHADING_RATE_2X1_PIXELS_QCOM ? "2x1" :
+                     g_particleVrsRate == GL_SHADING_RATE_1X2_PIXELS_QCOM ? "1x2" : "off");
+        }
     }
     return g_ready;
 }
@@ -807,6 +1241,16 @@ void ResizePixels(int width, int height) {
     g_height = height;
     // The storage of the internal target, its depth buffer and every screen-sized target made again at the new size
     // (the ids, textures and frame buffers stay: the game does not notice; the contents are lost for one frame).
+    // Detach shared depth & implicit MSAA attachments before resizing textures so glClear never sees mismatched dimensions.
+    GlBindFramebuffer(g_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_colorTex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+    for (RenderTarget& t : g_targets) {
+        if (t.fbo == 0 || t.screenShift != 0) continue;
+        GlBindFramebuffer(t.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+    }
     auto resize = [&](GLuint texture, GLuint fbo, int w, int h) {
         GlBindTexture2D(texture);
         GlFlushActiveTexture();
@@ -819,8 +1263,7 @@ void ResizePixels(int width, int height) {
     resize(g_colorTex, g_fbo, width, height);
     for (RenderTarget& t : g_targets) {
         if (t.fbo == 0 || t.screenShift < 0) continue;
-        t.width = std::max(1, width >> t.screenShift);
-        t.height = std::max(1, height >> t.screenShift);
+        TargetPixelsForShift(t.screenShift, width, height, &t.width, &t.height, !t.needsFullRes);
         resize(t.texture, t.fbo, t.width, t.height);
     }
     // The depth buffer and the multisampled surfaces at the new size.
@@ -828,6 +1271,7 @@ void ResizePixels(int width, int height) {
         DOTD_LOG("gfx: MSAA %dx at %dx%d pixels failed: off", g_msaaSamples, width, height);
         g_msaaSamples = 0;
     }
+    RefreshDirectFbo0();
     BindCurrent();
 }
 }  // namespace
@@ -992,11 +1436,13 @@ int SetAntialiasing(int samples, bool fxaa) {
         g_msaaSamples = use;
         BindCurrent();
     }
+    RefreshDirectFbo0();
     DOTD_LOG("gfx: anti-aliasing %s", AntialiasingName());
     return g_msaaSamples;
 }
 
 int MsaaSamples() { return g_msaaSamples; }
+int MaxMsaaSamples() { return g_maxMsaaSamples; }
 bool FxaaEnabled() { return g_fxaa; }
 
 const char* AntialiasingName() {
@@ -1056,9 +1502,26 @@ void AntialiasScene() {
     GlBindVertexArray(g_vao);
     perf::Add(perf::kDraws);
     ApplyAlphaCoverage();
+    GlShadingRate(GL_SHADING_RATE_1X1_PIXELS_QCOM);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (multisampled) {
         g_msDirty = true;
+    } else if (g_msaaRenderToTex && g_msaaSamples > 0) {
+        // g_fbo uses EXT_multisampled_render_to_texture (multisampled color): glBlitFramebuffer from single-sampled
+        // g_fxaaTempFbo into a multisampled FBO is illegal in GLES. Copy back via a fullscreen quad instead.
+        GlBindFramebuffer(g_fbo);
+        GlViewport(0, 0, g_width, g_height);
+        GlUseProgram(g_quadProgram);
+        glUniform4f(g_quadRect, -1.0f, -1.0f, 1.0f, 1.0f);
+        glUniform4f(g_quadColor, 1.0f, 1.0f, 1.0f, 1.0f);
+        glUniform1i(g_quadTex, 0);
+        GlActiveTexture(0);
+        GlBindTexture2D(g_fxaaTempTex);
+        GlBindVertexArray(g_vao);
+        perf::Add(perf::kDraws);
+        ApplyAlphaCoverage();
+        GlShadingRate(GL_SHADING_RATE_1X1_PIXELS_QCOM);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     } else {
         ResolveSurface(g_fxaaTempFbo, g_fbo, g_width, g_height);  // (a plain copy: both single-sampled)
     }
@@ -1069,12 +1532,17 @@ void Shutdown() {
     if (!g_ready) return;
     cg::StopPrebuild();  // (its threads use contexts that share this one's objects)
     perf::Shutdown();
+    touch_overlay::Shutdown();
     ReleaseStreamMeshes();  // mesh.h: while the context and IsReady() are still there
     g_ready = false;
     if (g_vao) GlDeleteVertexArray(g_vao);
     if (g_imVao) GlDeleteVertexArray(g_imVao);
     if (g_imVbo) glDeleteBuffers(1, &g_imVbo);
     if (g_imIbo) glDeleteBuffers(1, &g_imIbo);
+    DestroyRings();
+    g_imBoundVbo = 0;
+    g_imBoundIbo = 0;
+    g_imAttribOffset = 0;
     if (g_quadProgram) glDeleteProgram(g_quadProgram);
     if (g_blitProgram) glDeleteProgram(g_blitProgram);
     if (g_imProgram) glDeleteProgram(g_imProgram);
@@ -1098,6 +1566,15 @@ void Shutdown() {
     ForgetGlState();
     ForgetVertexAttribDefaults(~0u);
     g_currentTarget = 0;
+    g_directFbo0 = false;
+    g_fbo0InvalidatedThisFrame = false;
+    g_sceneDepthWritten = false;
+    if (g_blitReadFbo != 0) GlDeleteFramebuffer(g_blitReadFbo);
+    g_blitReadFbo = 0;
+    g_blitReadTex = 0;
+    g_vrsSupported = false;
+    g_particleVrsRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;
+    g_shadingRate = GL_SHADING_RATE_1X1_PIXELS_QCOM;
     g_vao = g_imVao = g_imVbo = g_imIbo = 0;
     g_quadProgram = g_blitProgram = g_imProgram = g_whiteTex = g_colorTex = g_depthRb = g_fbo = 0;
 }
@@ -1114,9 +1591,9 @@ uint32_t CreateRenderTarget(int width, int height) {
     if (!g_ready || width <= 0 || height <= 0) return 0;
     RenderTarget t;
     t.screenShift = ScreenShiftOf(width, height);
+    t.needsFullRes = (t.screenShift == 0 && !g_capPostFxCopyAllowed);
     if (t.screenShift >= 0) {  // (the pixel size and the resolution scale)
-        width = std::max(1, g_width >> t.screenShift);
-        height = std::max(1, g_height >> t.screenShift);
+        TargetPixelsForShift(t.screenShift, g_width, g_height, &width, &height, !t.needsFullRes);
     }
     t.width = width;
     t.height = height;
@@ -1129,7 +1606,7 @@ uint32_t CreateRenderTarget(int width, int height) {
     glGenFramebuffers(1, &t.fbo);
     GlBindFramebuffer(t.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
-    if (t.screenShift == 0 && g_msaaSamples == 0)
+    if (t.screenShift == 0 && g_msaaSamples == 0 && t.needsFullRes)
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_depthRb);
     const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     if (complete) {
@@ -1145,12 +1622,7 @@ uint32_t CreateRenderTarget(int width, int height) {
         GlDeleteTexture(t.texture);
         return 0;
     }
-    if (t.screenShift == 0 && g_msaaSamples > 0 && !MakeMsSurface(&t.msFbo, &t.msColor, width, height, g_msaaSamples)) {
-        // (Unexpected: the internal target's surface of the same size and samples was made.) Drawn single-sampled,
-        // without the depth buffer.
-        DOTD_LOG("gfx: render target %dx%d: no %dx multisampled surface", width, height, g_msaaSamples);
-        DropMsSurface(&t.msFbo, &t.msColor);
-    }
+    // Multisampled surface (t.msFbo) is created lazily by EnsureCurrentTargetMsaa() when 3D/depth work targets it.
     for (size_t i = 0; i < g_targets.size(); ++i) {
         if (g_targets[i].fbo == 0) {
             g_targets[i] = t;
@@ -1164,6 +1636,7 @@ uint32_t CreateRenderTarget(int width, int height) {
 void DestroyRenderTarget(uint32_t target) {
     if (!g_ready || target == 0 || target > g_targets.size()) return;
     RenderTarget& t = g_targets[target - 1];
+    if (t.texture != 0 && t.texture == g_blitReadTex) g_blitReadTex = 0;
     if (t.fbo != 0) GlDeleteFramebuffer(t.fbo);
     if (t.texture != 0) GlDeleteTexture(t.texture);
     DropMsSurface(&t.msFbo, &t.msColor);
@@ -1173,6 +1646,7 @@ void DestroyRenderTarget(uint32_t target) {
 
 uint32_t RenderTargetTexture(uint32_t target) {
     if (target == 0) {
+        if (g_directFbo0) FallbackDirectFbo0ToOffscreen();
         ResolveInternal();
         return g_colorTex;
     }
@@ -1196,6 +1670,14 @@ void SetFrontFaceClockwise(bool clockwise) { g_frontCW = clockwise; }
 
 void ClearTarget(bool color, bool depth, float r, float g, float b, float a) {
     if (!g_ready) return;
+    if (depth) {
+        EnsureCurrentTargetMsaa();
+        if (g_currentTarget == 0) {
+            g_sceneDepthWritten = false;
+        } else if (g_currentTarget <= g_targets.size() && g_targets[g_currentTarget - 1].screenShift == 0) {
+            g_sceneDepthWritten = true;
+        }
+    }
     BindCurrent();
     GLbitfield mask = 0;
     if (color) {
@@ -1217,8 +1699,8 @@ uint32_t CreateTexture(TextureFormat format, int width, int height, int levelCou
     GlFlushActiveTexture();
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     int w = width, h = height;
-#ifdef __EMSCRIPTEN__
-    // WebGL takes a compressed image only when its top level's sides are multiples of 4; the others are decoded.
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+    // WebGL / GLES take a compressed image only when its top level's sides are multiples of 4; the others are decoded.
     const bool s3tc = g_s3tc && (width & 3) == 0 && (height & 3) == 0;
 #else
     const bool s3tc = g_s3tc;
@@ -1255,8 +1737,8 @@ uint32_t CreateTexture(TextureFormat format, int width, int height, int levelCou
     }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levelCount - 1);
-#ifndef __EMSCRIPTEN__
-    // (WebGL 2 has no LOD bias parameter: there the translated pixel shaders' lookups carry it, cg_to_glsl.cpp.)
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+    // (GLES 3.0 / WebGL 2 has no LOD bias parameter: there the translated pixel shaders' lookups carry it, cg_to_glsl.cpp.)
     if (levelCount > 1) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, kPsglLodBias);
 #endif
     SetDefaultSampler(GL_LINEAR);
@@ -1329,6 +1811,9 @@ void ApplySamplerState(uint32_t texture, const DrawState& state) {
 
 void ApplyState(const DrawState& state) {
     if (!g_ready) return;
+    if (g_currentTarget == 0 && g_directFbo0 && g_sceneDepthWritten && (state.depthTest || state.depthWrite)) {
+        FallbackDirectFbo0ToOffscreen();
+    }
     if (state.blend) {
         GlCap(GL_BLEND, true);
         GlBlendFunc(GlBlend(state.srcBlend), GlBlend(state.dstBlend));
@@ -1355,7 +1840,12 @@ void SetViewProjection(const float matrix[16]) { std::memcpy(g_viewProj, matrix,
 
 // mesh.h: a draw outside DrawPrimitive goes into the current render target.
 void BindTarget() {
-    if (g_ready) BindCurrent();
+    if (!g_ready) return;
+    if (g_currentTarget != 0 && g_currentTarget <= g_targets.size() && g_targets[g_currentTarget - 1].screenShift == 0) {
+        g_sceneDepthWritten = true;
+    }
+    EnsureCurrentTargetMsaa();
+    BindCurrent();
 }
 
 // mesh.h: a texture unit's texture and sampler state (the shader's samplers sit on the units of their registers).
@@ -1580,13 +2070,127 @@ void GlCullFace(uint32_t mode) {
     g_fixed.cullModeKnown = true;
 }
 
+void* AllocStreamRingVbo(size_t bytes, size_t alignment, uint32_t* outVbo, size_t* outOffset) {
+    if (!g_ready || g_vboRing.mapped == nullptr) return nullptr;
+    size_t off = 0;
+    void* ptr = g_vboRing.Alloc(bytes, alignment, &off);
+    if (ptr == nullptr) return nullptr;
+    *outVbo = g_vboRing.buffer;
+    *outOffset = off;
+    return ptr;
+}
+
+void* AllocStreamRingIbo(size_t bytes, size_t alignment, uint32_t* outIbo, size_t* outOffset) {
+    if (!g_ready || g_iboRing.mapped == nullptr) return nullptr;
+    size_t off = 0;
+    void* ptr = g_iboRing.Alloc(bytes, alignment, &off);
+    if (ptr == nullptr) return nullptr;
+    *outIbo = g_iboRing.buffer;
+    *outOffset = off;
+    return ptr;
+}
+
+void GlShadingRate(uint32_t rate) {
+    if (!g_vrsSupported || g_shadingRate == rate) return;
+    gl::glShadingRateQCOM(static_cast<GLenum>(rate));
+    g_shadingRate = rate;
+}
+
+uint32_t ParticleShadingRate() { return g_particleVrsRate; }
+
+bool GlBlendAndNoDepthWrite() { return g_fixed.blend == 1 && g_fixed.depthMask == 0 && g_coverageOn != 1; }
+
 void DrawPrimitive(Primitive primitive, const Vertex* vertices, int count, const uint16_t* indices, int indexCount,
                    const float* model, const float* colorScale, const DrawState& state) {
     if (!g_ready || count <= 0) return;
     if (indices != nullptr && indexCount <= 0) return;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     static const float kOne[4] = {1, 1, 1, 1};
+    if (state.depthTest || state.depthWrite) {
+        EnsureCurrentTargetMsaa();
+        if (g_currentTarget == 0 && g_directFbo0 && g_sceneDepthWritten) {
+            FallbackDirectFbo0ToOffscreen();
+        }
+    }
     BindCurrent();
+    // Fast path for unblended fullscreen quads in DrawPrimitive:
+    //  (a) 1:1 same-size untinted copy of another render target -> hardware glBlitFramebuffer (bit-exact, skips g_imProgram).
+    //  (b) Otherwise on an offscreen target -> invalidate GL_COLOR_ATTACHMENT0 to skip useless GMEM load on tile GPUs.
+    if (!state.blend && !state.alphaTest && !state.depthTest && !state.depthWrite &&
+        model == nullptr && count == 4 && indices == nullptr && primitive == Primitive::kTriangleStrip) {
+        float nx[4], ny[4];
+        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        bool valid = true;
+        for (int i = 0; i < 4; ++i) {
+            const float x = vertices[i].x, y = vertices[i].y, z = vertices[i].z;
+            const float w = g_viewProj[3] * x + g_viewProj[7] * y + g_viewProj[11] * z + g_viewProj[15];
+            if (std::fabs(w) < 1e-6f) { valid = false; break; }
+            nx[i] = (g_viewProj[0] * x + g_viewProj[4] * y + g_viewProj[8] * z + g_viewProj[12]) / w;
+            ny[i] = (g_viewProj[1] * x + g_viewProj[5] * y + g_viewProj[9] * z + g_viewProj[13]) / w;
+            if (nx[i] < minX) minX = nx[i];
+            if (nx[i] > maxX) maxX = nx[i];
+            if (ny[i] < minY) minY = ny[i];
+            if (ny[i] > maxY) maxY = ny[i];
+        }
+        const bool fullQuad = valid && minX <= -0.999f && maxX >= 0.999f && minY <= -0.999f && maxY >= 0.999f;
+        if (fullQuad && g_blitCopyAllowed && state.texture != 0 && !CurrentTargetMultisampled()) {
+            const bool unitScale = (colorScale == nullptr) ||
+                (colorScale[0] == 1.0f && colorScale[1] == 1.0f && colorScale[2] == 1.0f && colorScale[3] == 1.0f);
+            bool whiteVerts = unitScale;
+            for (int i = 0; i < 4 && whiteVerts; ++i) {
+                whiteVerts = (vertices[i].rgba[0] == 255 && vertices[i].rgba[1] == 255 &&
+                              vertices[i].rgba[2] == 255 && vertices[i].rgba[3] == 255);
+            }
+            if (whiteVerts) {
+                // Verify exact axis-aligned UV mapping (either unflipped or Y-flipped).
+                bool matchNormal = true, matchFlipY = true;
+                for (int i = 0; i < 4; ++i) {
+                    const float expectU = nx[i] < 0.0f ? 0.0f : 1.0f;
+                    const float expectVNormal = ny[i] < 0.0f ? 0.0f : 1.0f;
+                    const float expectVFlip = ny[i] < 0.0f ? 1.0f : 0.0f;
+                    if (std::fabs(vertices[i].u - expectU) > 1e-3f) { matchNormal = matchFlipY = false; break; }
+                    if (std::fabs(vertices[i].v - expectVNormal) > 1e-3f) matchNormal = false;
+                    if (std::fabs(vertices[i].v - expectVFlip) > 1e-3f) matchFlipY = false;
+                }
+                if (matchNormal || matchFlipY) {
+                    const int dstW = g_currentTarget != 0 ? g_targets[g_currentTarget - 1].width : g_width;
+                    const int dstH = g_currentTarget != 0 ? g_targets[g_currentTarget - 1].height : g_height;
+                    for (size_t i = 0; i < g_targets.size(); ++i) {
+                        const RenderTarget& src = g_targets[i];
+                        if (src.fbo == 0 || src.texture != state.texture || (i + 1) == g_currentTarget) continue;
+                        if (src.width == dstW && src.height == dstH) {
+                            const GLuint dstFbo = g_fboKnown ? g_boundFbo : 0;
+                            if (g_currentTarget != 0 && gl::glInvalidateFramebuffer != nullptr) {
+                                static const GLenum kColorAtt = GL_COLOR_ATTACHMENT0;
+                                gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &kColorAtt);
+                            }
+                            if (g_blitReadFbo == 0) glGenFramebuffers(1, &g_blitReadFbo);
+                            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_blitReadFbo);
+                            if (g_blitReadTex != src.texture) {
+                                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src.texture, 0);
+                                g_blitReadTex = src.texture;
+                            }
+                            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+                            const GLint sy0 = matchFlipY ? src.height : 0;
+                            const GLint sy1 = matchFlipY ? 0 : src.height;
+                            glBlitFramebuffer(0, sy0, src.width, sy1, 0, 0, dstW, dstH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                            glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+                            g_boundFbo = dstFbo;
+                            g_fboKnown = true;
+                            perf::Add(perf::kDraws);
+                            GlDepthMask(true);
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (fullQuad && g_currentTarget != 0 && gl::glInvalidateFramebuffer != nullptr) {
+            static const GLenum kColorAtt = GL_COLOR_ATTACHMENT0;
+            gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &kColorAtt);
+        }
+    }
     GlUseProgram(g_imProgram);
     // The uniforms: only what differs from the last upload (g_imUniforms; the sampler's unit was set at Init).
     ImUniforms& u = g_imUniforms;
@@ -1628,20 +2232,74 @@ void DrawPrimitive(Primitive primitive, const Vertex* vertices, int count, const
     if (state.texture != 0) ApplySamplerState(state.texture, state);
     ApplyState(state);
     GlBindVertexArray(g_imVao);
-    glBindBuffer(GL_ARRAY_BUFFER, g_imVbo);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(count) * sizeof(Vertex), vertices, GL_STREAM_DRAW);
+    const size_t vBytes = static_cast<size_t>(count) * sizeof(Vertex);
+    const size_t iBytes = indices != nullptr ? static_cast<size_t>(indexCount) * sizeof(uint16_t) : 0;
+    size_t vOff = 0, iOff = 0;
+    void* vDst = g_vboRing.Alloc(vBytes, sizeof(Vertex), &vOff);
+    void* iDst = (vDst != nullptr && indices != nullptr) ? g_iboRing.Alloc(iBytes, 4, &iOff) : nullptr;
+    const bool useRing = (vDst != nullptr && (indices == nullptr || iDst != nullptr));
+
     perf::Add(perf::kDraws);
-    perf::Add(perf::kBufferUploads, indices != nullptr ? 2 : 1);
-    perf::Add(perf::kBufferBytes,
-              static_cast<uint64_t>(count) * sizeof(Vertex) + (indices != nullptr ? static_cast<uint64_t>(indexCount) * 2 : 0));
     g_coverageNext = coverage != 0;
     ApplyAlphaCoverage();
-    if (indices != nullptr) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexCount) * sizeof(uint16_t), indices,
-                     GL_STREAM_DRAW);
-        glDrawElements(GlPrimitive(primitive), indexCount, GL_UNSIGNED_SHORT, nullptr);
+    {
+        const int stage = gpuprof::CurrentStage();
+        const bool particleVrs = state.blend && !state.depthWrite && !state.alphaTest &&
+                                 (stage == 10 || (stage >= 13 && stage <= 15));
+        GlShadingRate(particleVrs ? g_particleVrsRate : GL_SHADING_RATE_1X1_PIXELS_QCOM);
+    }
+
+    if (useRing) {
+        std::memcpy(vDst, vertices, vBytes);
+        perf::Add(perf::kBufferBytes, vBytes + iBytes);
+        if (indices != nullptr) {
+            std::memcpy(iDst, indices, iBytes);
+            if (g_imBoundIbo != g_iboRing.buffer) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iboRing.buffer);
+                g_imBoundIbo = g_iboRing.buffer;
+            }
+            if (g_imBoundVbo != g_vboRing.buffer || g_imAttribOffset != vOff) {
+                glBindBuffer(GL_ARRAY_BUFFER, g_vboRing.buffer);
+                glVertexAttribPointer(0, 3, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(vOff + 0));
+                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(Vertex), reinterpret_cast<const void*>(vOff + 12));
+                glVertexAttribPointer(2, 2, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(vOff + 16));
+                g_imBoundVbo = g_vboRing.buffer;
+                g_imAttribOffset = vOff;
+            }
+            glDrawElements(GlPrimitive(primitive), indexCount, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(iOff));
+        } else {
+            if (g_imBoundVbo != g_vboRing.buffer || g_imAttribOffset != 0) {
+                glBindBuffer(GL_ARRAY_BUFFER, g_vboRing.buffer);
+                glVertexAttribPointer(0, 3, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(0));
+                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(Vertex), reinterpret_cast<const void*>(12));
+                glVertexAttribPointer(2, 2, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(16));
+                g_imBoundVbo = g_vboRing.buffer;
+                g_imAttribOffset = 0;
+            }
+            glDrawArrays(GlPrimitive(primitive), static_cast<GLint>(vOff / sizeof(Vertex)), count);
+        }
     } else {
-        glDrawArrays(GlPrimitive(primitive), 0, count);
+        glBindBuffer(GL_ARRAY_BUFFER, g_imVbo);
+        if (g_imBoundVbo != g_imVbo || g_imAttribOffset != 0) {
+            glVertexAttribPointer(0, 3, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(0));
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(Vertex), reinterpret_cast<const void*>(12));
+            glVertexAttribPointer(2, 2, GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<const void*>(16));
+            g_imBoundVbo = g_imVbo;
+            g_imAttribOffset = 0;
+        }
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vBytes), vertices, GL_STREAM_DRAW);
+        perf::Add(perf::kBufferUploads, indices != nullptr ? 2 : 1);
+        perf::Add(perf::kBufferBytes, vBytes + iBytes);
+        if (indices != nullptr) {
+            if (g_imBoundIbo != g_imIbo) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_imIbo);
+                g_imBoundIbo = g_imIbo;
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(iBytes), indices, GL_STREAM_DRAW);
+            glDrawElements(GlPrimitive(primitive), indexCount, GL_UNSIGNED_SHORT, nullptr);
+        } else {
+            glDrawArrays(GlPrimitive(primitive), 0, count);
+        }
     }
     ForgetVertexAttribDefaults(0x7u);  // g_imVao's arrays (slots 0..2): see DrawMesh
     GlDepthMask(true);
@@ -1666,14 +2324,15 @@ void DrawQuad(uint32_t texture, float x0, float y0, float x1, float y1, uint32_t
     GlBindTexture2D(texture ? texture : g_whiteTex);
     GlBindVertexArray(g_vao);
     ApplyAlphaCoverage();
+    GlShadingRate(GL_SHADING_RATE_1X1_PIXELS_QCOM);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
 bool ReadTarget(uint8_t* rgba) {
     if (!g_ready) return false;
     std::vector<uint8_t> rows(static_cast<size_t>(g_width) * g_height * 4);
-    ResolveInternal();
-    GlBindFramebuffer(g_fbo);
+    if (!g_directFbo0) ResolveInternal();
+    GlBindFramebuffer(g_directFbo0 ? 0 : g_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, g_width, g_height, GL_RGBA, GL_UNSIGNED_BYTE, rows.data());
     const size_t stride = static_cast<size_t>(g_width) * 4;
@@ -1698,8 +2357,8 @@ bool SaveScreenshot(const char* path) {
         // Other pixels than the game's size (--resolution): the picture as it is, every pixel.
         const size_t pixels = static_cast<size_t>(g_width) * g_height;
         std::vector<uint8_t> rows(pixels * 4);
-        ResolveInternal();
-        GlBindFramebuffer(g_fbo);
+        if (!g_directFbo0) ResolveInternal();
+        GlBindFramebuffer(g_directFbo0 ? 0 : g_fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(0, 0, g_width, g_height, GL_RGBA, GL_UNSIGNED_BYTE, rows.data());
         perf::CaptureNextFrame();  // DOTD_RDOC_ON_SHOT (perf.h)
@@ -1728,51 +2387,154 @@ void EndFrame() {
     ++g_frames;
     if (platform::coop::IsFastForwarding()) return;
     MaybeScreenshot();
-    ResolveInternal();  // (multisampled: the picture into g_colorTex)
     int ww = 0, wh = 0;
     platform::sdl::GetDrawableSize(&ww, &wh);
-    GlBindFramebuffer(0);
-    GlViewport(0, 0, ww, wh);
-    GlCap(GL_BLEND, false);
-    GlCap(GL_DEPTH_TEST, false);
-    GlCap(GL_CULL_FACE, false);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
     // letterbox: keep the internal aspect ratio
     int vw = ww, vh = ww * g_baseHeight / g_baseWidth;
     if (vh > wh) {
         vh = wh;
         vw = wh * g_baseWidth / g_baseHeight;
     }
-    GlViewport((ww - vw) / 2, (wh - vh) / 2, vw, vh);
-    GlUseProgram(g_blitProgram);
-    glUniform1f(g_blitGamma, platform::GetVideoOutGamma());
-    glUniform1i(g_blitTex, 0);
-    {
-        // The filter (kBlitFS): texels per window pixel; above 2, ceil(ratio / 2) taps per axis (at most 4), spaced so
-        // their 2 x 2 texel means tile the window pixel's footprint.
-        const float ratio = std::max(static_cast<float>(g_width) / std::max(1, vw), static_cast<float>(g_height) / std::max(1, vh));
-        const int taps = ratio > 2.0f ? std::min(4, static_cast<int>(std::ceil(ratio * 0.5f))) : 1;
-        const float step[2] = {taps > 1 ? 1.0f / (taps * std::max(1, vw)) : 0.0f, taps > 1 ? 1.0f / (taps * std::max(1, vh)) : 0.0f};
-        if (taps != g_blitTapsSet || step[0] != g_blitTapStepSet[0] || step[1] != g_blitTapStepSet[1]) {
-            glUniform1i(g_blitTaps, taps);
-            glUniform2fv(g_blitTapStep, 1, step);
-            g_blitTapsSet = taps;
-            g_blitTapStepSet[0] = step[0];
-            g_blitTapStepSet[1] = step[1];
+    const int vx = (ww - vw) / 2;
+    const int vy = (wh - vh) / 2;
+    const bool fullScreen = (vx == 0 && vy == 0 && vw == ww && vh == wh);
+    const float gamma = platform::GetVideoOutGamma();
+    const float ratio = std::max(static_cast<float>(g_width) / std::max(1, vw), static_cast<float>(g_height) / std::max(1, vh));
+    const int taps = ratio > 2.0f ? std::min(4, static_cast<int>(std::ceil(ratio * 0.5f))) : 1;
+
+    // Direct 1-pass MSAA resolve from g_msFbo -> FBO 0 (skips writing & re-reading 18.4 MB g_colorTex at native 1440p).
+    static bool s_directMsaaChecked = false;
+    static bool s_directMsaaOk = true;
+    bool presented = false;
+    if (g_directFbo0) {
+        // Target 0 already rendered straight into FBO 0: discard FBO 0 depth+stencil and skip the final blit completely.
+        GlBindFramebuffer(0);
+        if (gl::glInvalidateFramebuffer != nullptr) {
+            static const GLenum kDefaultDepthStencil[2] = {GL_DEPTH, GL_STENCIL};
+            gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, kDefaultDepthStencil);
+        }
+        presented = true;
+    }
+    if (!presented && s_directMsaaOk && g_msFbo != 0 && g_msDirty && fullScreen && taps == 1 &&
+        g_width == vw && g_height == vh && std::fabs(gamma - 1.0f) < 1e-4f) {
+        if (gl::glInvalidateFramebuffer != nullptr) {
+            GlBindFramebuffer(0);
+            static const GLenum kDefaultAtts[3] = {GL_COLOR, GL_DEPTH, GL_STENCIL};
+            gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, kDefaultAtts);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_msFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        if (!s_directMsaaChecked) {
+            while (glGetError() != GL_NO_ERROR) {}
+        }
+        glBlitFramebuffer(0, 0, g_width, g_height, 0, 0, vw, vh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (!s_directMsaaChecked) {
+            s_directMsaaChecked = true;
+            if (glGetError() != GL_NO_ERROR) {
+                s_directMsaaOk = false;
+                DOTD_LOG("gfx: direct MSAA resolve to default framebuffer unsupported (falling back to 2-pass)");
+            }
+        }
+        if (s_directMsaaOk) {
+            if (gl::glInvalidateFramebuffer != nullptr) {
+                static const GLenum kMsAtts[2] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT};
+                gl::glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 2, kMsAtts);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            g_boundFbo = 0;
+            g_fboKnown = true;
+            g_msDirty = false;
+            perf::Add(perf::kTargetBinds, 2);
+            perf::Add(perf::kDraws);
+            presented = true;
         }
     }
-    GlActiveTexture(0);
-    GlBindTexture2D(g_colorTex);
-    GlBindVertexArray(g_vao);
-    perf::Add(perf::kUniforms, 2);
-    perf::Add(perf::kDraws);
-    ApplyAlphaCoverage();
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    if (!presented) {
+        ResolveInternal(/*endOfFrame=*/true);  // (multisampled: the picture into g_colorTex)
+        // Discard internal depth+stencil before switching to the default framebuffer so tile-based GPUs
+        // (Adreno/Mali) never spill the 18+ MB depth buffer from on-chip tile memory to RAM.
+        if (gl::glInvalidateFramebuffer != nullptr && g_msFbo == 0) {
+            GlBindFramebuffer(g_fbo);
+            static const GLenum kDepthStencil = GL_DEPTH_STENCIL_ATTACHMENT;
+            gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &kDepthStencil);
+        }
+
+        // Restrict hardware glBlitFramebuffer present to exact 1:1 (GL_NEAREST) blits:
+        // Qualcomm Adreno 7xx corrupts right-edge UBWC tiles (x >= 3072 on 3200x1440) during scaled GL_LINEAR
+        // glBlitFramebuffer into FBO 0. Scaled presents use kBlitFS (single bilinear fetch, skips pow() at gamma 1.0).
+        const bool canBlitFbo = (taps == 1 && std::fabs(gamma - 1.0f) < 1e-4f && g_width == vw && g_height == vh);
+        if (canBlitFbo) {
+            // Fast hardware blit path (skips 3-channel pow() fragment shader over 4.6M pixels on mobile).
+            GlBindFramebuffer(0);
+            if (!fullScreen) {
+                GlViewport(0, 0, ww, wh);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+            } else if (gl::glInvalidateFramebuffer != nullptr) {
+                static const GLenum kDefaultAtts[3] = {GL_COLOR, GL_DEPTH, GL_STENCIL};
+                gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, kDefaultAtts);
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            const GLenum filter = (g_width == vw && g_height == vh) ? GL_NEAREST : GL_LINEAR;
+            glBlitFramebuffer(0, 0, g_width, g_height, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, filter);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            g_boundFbo = 0;
+            g_fboKnown = true;
+            perf::Add(perf::kTargetBinds, 2);
+            perf::Add(perf::kDraws);
+        } else {
+            GlBindFramebuffer(0);
+            GlCap(GL_BLEND, false);
+            GlCap(GL_DEPTH_TEST, false);
+            GlCap(GL_CULL_FACE, false);
+            if (!fullScreen) {
+                GlViewport(0, 0, ww, wh);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+            } else if (gl::glInvalidateFramebuffer != nullptr) {
+                static const GLenum kDefaultAtts[3] = {GL_COLOR, GL_DEPTH, GL_STENCIL};
+                gl::glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, kDefaultAtts);
+            }
+            GlViewport(vx, vy, vw, vh);
+            GlUseProgram(g_blitProgram);
+            glUniform1f(g_blitGamma, gamma);
+            glUniform1i(g_blitTex, 0);
+            {
+                const float step[2] = {taps > 1 ? 1.0f / (taps * std::max(1, vw)) : 0.0f, taps > 1 ? 1.0f / (taps * std::max(1, vh)) : 0.0f};
+                if (taps != g_blitTapsSet || step[0] != g_blitTapStepSet[0] || step[1] != g_blitTapStepSet[1]) {
+                    glUniform1i(g_blitTaps, taps);
+                    glUniform2fv(g_blitTapStep, 1, step);
+                    g_blitTapsSet = taps;
+                    g_blitTapStepSet[0] = step[0];
+                    g_blitTapStepSet[1] = step[1];
+                }
+            }
+            GlActiveTexture(0);
+            GlBindTexture2D(g_colorTex);
+            GlBindVertexArray(g_vao);
+            perf::Add(perf::kUniforms, 2);
+            perf::Add(perf::kDraws);
+            ApplyAlphaCoverage();
+            GlShadingRate(GL_SHADING_RATE_1X1_PIXELS_QCOM);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+    }
+    GlBindFramebuffer(0);
+    GlViewport(0, 0, ww, wh);
+    touch_overlay::Draw(ww, wh);
     gpuprof::FrameEnd();
+    GlShadingRate(GL_SHADING_RATE_1X1_PIXELS_QCOM);
     perf::BeforePresent();
+    FenceRingSlice();
     platform::sdl::SwapWindow();
+    AdvanceRingSlice();
     perf::AfterPresent();
+    g_fbo0InvalidatedThisFrame = false;
+    g_sceneDepthWritten = false;
+    if (g_needSceneDepthFrames > 0) --g_needSceneDepthFrames;
+    RefreshDirectFbo0();
 }
 
 }  // namespace dotd::gfx

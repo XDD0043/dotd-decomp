@@ -26,6 +26,7 @@ void SwapWindow();
 void LogFrameStats();
 // The frame rate while the game runs (platform SetFps): the pacing is chosen again.
 void SetFrameRate(int frameRate);
+void SetVsync(bool vsync);
 // Microseconds spent sleeping inside WaitForSlot() on the most recent SwapWindow() call.
 uint64_t LastPaceWaitUs();
 void GetDrawableSize(int* width, int* height);
@@ -42,6 +43,7 @@ bool ReadPad(int port, uint16_t words[24]);
 // merged into port 0 like the keyboard. Any thread.
 void SetTouchPad(uint16_t digital1, uint16_t digital2, uint8_t leftX, uint8_t leftY, uint8_t rightX, uint8_t rightY);
 int ConnectedPadCount();
+int PhysicalGamepadCount();
 void Rumble(int port, uint8_t smallMotor, uint8_t largeMotor);
 
 }  // namespace dotd::platform::sdl

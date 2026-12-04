@@ -21,6 +21,8 @@ typedef unsigned int GLbitfield;
 typedef char GLchar;
 typedef ptrdiff_t GLsizeiptr;
 typedef ptrdiff_t GLintptr;
+typedef uint64_t GLuint64;
+typedef struct __GLsync* GLsync;
 
 enum : GLenum {
     GL_NO_ERROR = 0,
@@ -60,6 +62,9 @@ enum : GLenum {
     GL_COMPILE_STATUS = 0x8B81,
     GL_LINK_STATUS = 0x8B82,
     GL_FRAMEBUFFER_COMPLETE = 0x8CD5,
+    GL_COLOR = 0x1800,
+    GL_DEPTH = 0x1801,
+    GL_STENCIL = 0x1802,
     GL_COLOR_ATTACHMENT0 = 0x8CE0,
     GL_FRAMEBUFFER = 0x8D40,
     GL_COLOR_BUFFER_BIT = 0x00004000,
@@ -101,6 +106,15 @@ enum : GLenum {
     GL_TEXTURE_MAX_LOD = 0x813B,
     GL_TEXTURE_LOD_BIAS = 0x8501,
     GL_DEPTH_STENCIL_ATTACHMENT = 0x821A,
+    GL_MAP_WRITE_BIT = 0x0002,
+    GL_MAP_INVALIDATE_BUFFER_BIT = 0x0008,
+    GL_MAP_FLUSH_EXPLICIT_BIT = 0x0010,
+    GL_MAP_UNSYNCHRONIZED_BIT = 0x0020,
+    GL_MAP_PERSISTENT_BIT_EXT = 0x0040,
+    GL_MAP_COHERENT_BIT_EXT = 0x0080,
+    GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117,
+    GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001,
+    GL_TIMEOUT_EXPIRED = 0x911B,
     GL_NUM_EXTENSIONS = 0x821D,
     GL_R8 = 0x8229,
     GL_COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1,
@@ -124,6 +138,11 @@ enum : GLenum {
     // DEV (gpuprof.h, the variant statistics; desktop GL only: ES has only the ANY_SAMPLES queries).
     GL_SAMPLES_PASSED = 0x8914,
     GL_QUERY_RESULT = 0x8866,
+    // GL_QCOM_shading_rate (Adreno Variable Rate Shading).
+    GL_SHADING_RATE_1X1_PIXELS_QCOM = 0x96A6,
+    GL_SHADING_RATE_1X2_PIXELS_QCOM = 0x96A7,
+    GL_SHADING_RATE_2X1_PIXELS_QCOM = 0x96A8,
+    GL_SHADING_RATE_2X2_PIXELS_QCOM = 0x96A9,
 };
 
 #define DOTD_GL_FUNCTIONS(X)                                                                            \
@@ -220,6 +239,32 @@ namespace dotd::gfx::gl {
 #define DOTD_GL_DECLARE(ret, name, args) typedef ret(DOTD_GLAPI* PFN_##name) args; extern PFN_##name name;
 DOTD_GL_FUNCTIONS(DOTD_GL_DECLARE)
 #undef DOTD_GL_DECLARE
+
+// Optional GLES 3.0 / GL 4.3 / EXT entry points (may be null when unsupported).
+typedef void(DOTD_GLAPI* PFN_glInvalidateFramebuffer)(GLenum target, GLsizei numAttachments, const GLenum* attachments);
+extern PFN_glInvalidateFramebuffer glInvalidateFramebuffer;
+typedef void(DOTD_GLAPI* PFN_glFramebufferTexture2DMultisampleEXT)(GLenum target, GLenum attachment, GLenum textarget,
+                                                                   GLuint texture, GLint level, GLsizei samples);
+extern PFN_glFramebufferTexture2DMultisampleEXT glFramebufferTexture2DMultisampleEXT;
+typedef void(DOTD_GLAPI* PFN_glRenderbufferStorageMultisampleEXT)(GLenum target, GLsizei samples, GLenum internalformat,
+                                                                  GLsizei width, GLsizei height);
+extern PFN_glRenderbufferStorageMultisampleEXT glRenderbufferStorageMultisampleEXT;
+typedef void(DOTD_GLAPI* PFN_glBufferStorageEXT)(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags);
+extern PFN_glBufferStorageEXT glBufferStorageEXT;
+typedef void*(DOTD_GLAPI* PFN_glMapBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access);
+extern PFN_glMapBufferRange glMapBufferRange;
+typedef GLboolean(DOTD_GLAPI* PFN_glUnmapBuffer)(GLenum target);
+extern PFN_glUnmapBuffer glUnmapBuffer;
+typedef void(DOTD_GLAPI* PFN_glFlushMappedBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length);
+extern PFN_glFlushMappedBufferRange glFlushMappedBufferRange;
+typedef GLsync(DOTD_GLAPI* PFN_glFenceSync)(GLenum condition, GLbitfield flags);
+extern PFN_glFenceSync glFenceSync;
+typedef GLenum(DOTD_GLAPI* PFN_glClientWaitSync)(GLsync sync, GLbitfield flags, GLuint64 timeout);
+extern PFN_glClientWaitSync glClientWaitSync;
+typedef void(DOTD_GLAPI* PFN_glDeleteSync)(GLsync sync);
+extern PFN_glDeleteSync glDeleteSync;
+typedef void(DOTD_GLAPI* PFN_glShadingRateQCOM)(GLenum rate);
+extern PFN_glShadingRateQCOM glShadingRateQCOM;
 
 // Loads every entry point; false (with a log line) if one is missing.
 bool Load(void* (*getProc)(const char* name));

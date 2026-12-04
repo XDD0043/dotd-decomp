@@ -36,11 +36,18 @@
 #include "platform/gfx/device.h"
 #include "platform/log.h"
 #include "platform/net/coop_session.h"
+#include "platform/sdl/android_bridge.h"
 #include "platform/sdl/app.h"
 #include "platform/video/bink.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include "platform/web/web.h"
+#endif
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#include <chrono>
+#include <thread>
+#include "platform/android/pack_cache.h"
 #endif
 
 namespace {
@@ -180,6 +187,9 @@ int RunTestPattern() {
 // Runs at normal return and at the game's exit(0) (CKGameLoop_ShutdownAndExit).
 void OnProcessExit() {
     dotd::platform::coop::Shutdown();
+#ifdef __ANDROID__
+    dotd::platform::pack_cache::Shutdown();
+#endif
     if (!g_windowOpen) return;
     dotd::platform::sdl::LogFrameStats();
     dotd::gfx::Shutdown();
@@ -233,6 +243,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 #endif
+#ifdef __ANDROID__
+    {
+        const char* extPath = SDL_GetAndroidExternalStoragePath();
+        const char* intPath = SDL_GetAndroidInternalStoragePath();
+        const std::string cacheBase = (extPath && *extPath) ? std::string(extPath) : (intPath ? std::string(intPath) : std::string("."));
+        const std::string cacheRoot = cacheBase + "/pack-cache";
+        if (!dotd::platform::pack_cache::Init(cfg.usrdir, cacheRoot, "")) {
+            DOTD_LOG("main: pack_cache failed to initialize (no local USRDIR and unable to load pack/manifest.json)");
+            return 1;
+        }
+    }
+#endif
     if (cfg.usrdir.empty()) DOTD_LOG("main: no usrdir configured (dotd.ini usrdir=... or --usrdir PATH)");
 
     // The game's frame buffer and its pixels (--resolution WxH; platform/gfx/device.h ScreenSize). Also headless: the
@@ -279,10 +301,20 @@ int main(int argc, char** argv) {
         emscripten_set_main_loop(&WebCoopHandshakeTick, 0, true);
         return 0;
 #else
+        dotd::platform::android_bridge::NotifyCoopState(1, "Connecting...");
         if (!dotd::platform::coop::InitAndHandshake(cfg, headless)) {
             DOTD_LOG("coop: session did not start");
+            dotd::platform::android_bridge::NotifyCoopState(3, "Connection failed, cancelled, or timed out");
+#ifdef __ANDROID__
+            // Keep the Activity alive briefly so DotdActivity's error card ("Back to Solo") stays on screen.
+            for (int i = 0; i < 600; ++i) {
+                dotd::platform::sdl::PumpEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+#endif
             return 1;
         }
+        dotd::platform::android_bridge::NotifyCoopState(2, "");
 #endif
     }
 

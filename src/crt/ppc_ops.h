@@ -40,8 +40,9 @@ inline bool DetectHardwareFma() {
     int regs[4];
     __cpuid(regs, 1);
     const int ecx = regs[2];
+    const bool sse41 = (ecx & (1 << 19)) != 0;
     const bool fma = (ecx & (1 << 12)) != 0, osxsave = (ecx & (1 << 27)) != 0, avx = (ecx & (1 << 28)) != 0;
-    return fma && osxsave && avx && (_xgetbv(0) & 6u) == 6u;  // XMM and YMM state enabled by the OS
+    return sse41 && fma && osxsave && avx && (_xgetbv(0) & 6u) == 6u;  // XMM and YMM state enabled by the OS
 }
 // Set during static initialisation; a call before that takes the library path (the same result).
 inline const bool g_hardwareFma = DetectHardwareFma();
