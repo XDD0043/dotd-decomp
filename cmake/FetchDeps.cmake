@@ -1,7 +1,7 @@
 # dotd/cmake/FetchDeps.cmake: the third-party sources the build needs, fetched at configure time when they are not
 # already there, so a fresh copy of the repository (a git clone without submodules, or a downloaded zip) builds with
-# one command. Only source archives are fetched, each checked against its SHA-256; everything is compiled here with
-# the same compiler as the game, so there is no prebuilt binary and no ABI to match.
+# one command. Source archives are checked against their SHA-256 and Git checkouts against their pinned commit.
+# Everything is compiled here with the same compiler as the game.
 #
 #   dotd_fetch_source(NAME URL SHA256 SUBDIR CHECK_FILE OUT_VAR)
 #     OUT_VAR (a directory) is left alone when it already holds CHECK_FILE (a submodule, a clone, a -D path). Else the
@@ -10,7 +10,7 @@
 #
 # DOTD_FETCH_DEPS=OFF turns the downloads off (offline machines: put the sources in place by hand,
 # thirdparty/README.md).
-option(DOTD_FETCH_DEPS "Download the SDL and FFmpeg source archives when they are missing" ON)
+option(DOTD_FETCH_DEPS "Download missing third-party sources" ON)
 set(DOTD_FETCH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/.fetched")
 
 function(dotd_fetch_source name url sha256 subdir check_file out_var)
@@ -48,6 +48,53 @@ function(dotd_fetch_source name url sha256 subdir check_file out_var)
     if(NOT EXISTS "${dest}/${check_file}")
       message(WARNING "dotd: ${archive_name} did not hold ${subdir}/${check_file}")
       return()
+    endif()
+  endif()
+  set(${out_var} "${dest}" PARENT_SCOPE)
+endfunction()
+
+# WebRTC's source trees include pinned Git submodules. Keep a completed, patched checkout in
+# the same dependency cache as the source archives. An existing user-supplied tree takes precedence.
+function(dotd_fetch_git_source name url tag revision patch out_var)
+  if(EXISTS "${${out_var}}/CMakeLists.txt" OR NOT DOTD_FETCH_DEPS)
+    return()
+  endif()
+  set(dest "${DOTD_FETCH_ROOT}/${name}-${tag}")
+  if(NOT EXISTS "${dest}/CMakeLists.txt")
+    find_package(Git QUIET)
+    if(NOT Git_FOUND)
+      message(STATUS "dotd: Git was not found. Install Git to download the ${name} source for Room Code co-op.")
+      return()
+    endif()
+    file(MAKE_DIRECTORY "${DOTD_FETCH_ROOT}")
+    file(LOCK "${dest}.lock" GUARD FUNCTION TIMEOUT 120 RESULT_VARIABLE locked)
+    if(NOT locked STREQUAL "0")
+      message(WARNING "dotd: could not lock the ${name} source cache: ${locked}")
+      return()
+    endif()
+    if(NOT EXISTS "${dest}/CMakeLists.txt")
+      set(staging "${dest}.partial")
+      file(REMOVE_RECURSE "${staging}")
+      message(STATUS "dotd: cloning the ${name} source (${tag})")
+      execute_process(COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false clone --depth 1 --branch "${tag}"
+                      ${ARGN} --shallow-submodules "${url}" "${staging}" RESULT_VARIABLE result)
+      if(result EQUAL 0)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${staging}" rev-parse HEAD
+                        OUTPUT_VARIABLE actual OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE result)
+        if(result EQUAL 0 AND NOT actual STREQUAL revision)
+          message(WARNING "dotd: ${name} tag ${tag} resolved to ${actual}, expected ${revision}")
+          set(result 1)
+        endif()
+      endif()
+      if(result EQUAL 0 AND NOT patch STREQUAL "")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${staging}" apply "${patch}" RESULT_VARIABLE result)
+      endif()
+      if(NOT result EQUAL 0)
+        file(REMOVE_RECURSE "${staging}")
+        message(WARNING "dotd: could not prepare the ${name} source for Room Code co-op")
+        return()
+      endif()
+      file(RENAME "${staging}" "${dest}")
     endif()
   endif()
   set(${out_var} "${dest}" PARENT_SCOPE)

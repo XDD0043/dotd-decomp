@@ -115,10 +115,22 @@ endif()
 
 # WebRTC DataChannel (optional native NAT hole punching + Desktop<->Web cross-play):
 # Built from pure source (libdatachannel + MbedTLS, no preinstalled OpenSSL required).
+option(DOTD_ENABLE_WEBRTC "Enable native Room Code co-op when its sources are available" ON)
 set(DOTD_LIBDATACHANNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libdatachannel" CACHE PATH "libdatachannel source tree (v0.22.5)")
 set(DOTD_MBEDTLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/mbedtls" CACHE PATH "MbedTLS source tree (v3.6.2)")
 set(DOTD_HAVE_WEBRTC 0)
-if(NOT EMSCRIPTEN AND EXISTS "${DOTD_LIBDATACHANNEL_DIR}/CMakeLists.txt" AND EXISTS "${DOTD_MBEDTLS_DIR}/CMakeLists.txt")
+if(WIN32 AND DOTD_ENABLE_WEBRTC)
+  dotd_fetch_git_source(libdatachannel "https://github.com/paullouisageneau/libdatachannel.git" v0.22.5
+                        988e3f3a8e018711e3fc6d9500344d35b8a45a8d
+                        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/libdatachannel-mbedtls-clienthello.patch"
+                        DOTD_LIBDATACHANNEL_DIR --recurse-submodules=deps/plog --recurse-submodules=deps/usrsctp
+                        --recurse-submodules=deps/libjuice)
+  dotd_fetch_git_source(mbedtls "https://github.com/Mbed-TLS/mbedtls.git" v3.6.2
+                        107ea89daaefb9867ea9121002fbbdf926780e98 "" DOTD_MBEDTLS_DIR
+                        --recurse-submodules=framework)
+endif()
+if(DOTD_ENABLE_WEBRTC AND NOT EMSCRIPTEN AND EXISTS "${DOTD_LIBDATACHANNEL_DIR}/CMakeLists.txt"
+   AND EXISTS "${DOTD_MBEDTLS_DIR}/CMakeLists.txt")
   set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
   set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
   set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
@@ -141,8 +153,8 @@ if(NOT EMSCRIPTEN AND EXISTS "${DOTD_LIBDATACHANNEL_DIR}/CMakeLists.txt" AND EXI
   add_subdirectory("${DOTD_LIBDATACHANNEL_DIR}" "${CMAKE_BINARY_DIR}/thirdparty/libdatachannel" EXCLUDE_FROM_ALL)
   set(DOTD_HAVE_WEBRTC 1)
   message(STATUS "dotd: WebRTC DataChannel enabled (libdatachannel + MbedTLS)")
-elseif(NOT EMSCRIPTEN)
-  message(STATUS "dotd: no libdatachannel/mbedtls clone: Room Code WebRTC transport disabled (Direct UDP/UPnP still available)")
+elseif(DOTD_ENABLE_WEBRTC AND NOT EMSCRIPTEN)
+  message(STATUS "dotd: WebRTC sources unavailable: Room Code co-op disabled (Direct IP still available; see thirdparty/README.md)")
 endif()
 
 # ---- our code: floating point must match the PS3 (outputs/decompilation-plan.md section 4) ------

@@ -53,6 +53,16 @@ using Clock = std::chrono::steady_clock;
 // Synthetic stable endpoint returned by Recv() so coop_session.cpp can treat UDP and WebRTC uniformly.
 constexpr Endpoint kWebRtcPeerEndpoint = {0x7f000001u, 1u};
 
+#if !defined(__EMSCRIPTEN__) && !(defined(DOTD_HAVE_WEBRTC) && DOTD_HAVE_WEBRTC)
+#ifdef _WIN32
+constexpr char kWebRtcUnavailable[] = "coop/webrtc: Room Code requires a WebRTC-enabled build. "
+                                      "Install Git for Windows, then click Build in the launcher (see thirdparty/README.md).";
+#else
+constexpr char kWebRtcUnavailable[] = "coop/webrtc: Room Code requires libdatachannel and Mbed TLS at build time "
+                                      "(see thirdparty/README.md).";
+#endif
+#endif
+
 std::string JsonEscape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 32);
@@ -521,8 +531,7 @@ bool WebRtcTransport::ConnectHost(const std::string& signalUrl, const std::strin
     (void)onRoomReady;
     (void)pumpFn;
     (void)abortFn;
-    DOTD_LOG("coop/webrtc: ERROR: this build does not include libdatachannel (clone libdatachannel + mbedtls into "
-             "dotd/thirdparty/)");
+    DOTD_LOG("%s", kWebRtcUnavailable);
     return false;
 #endif
 }
@@ -686,7 +695,7 @@ bool WebRtcTransport::ConnectGuest(const std::string& signalUrl, const std::stri
     (void)timeoutSec;
     (void)pumpFn;
     (void)abortFn;
-    DOTD_LOG("coop/webrtc: ERROR: this build does not include libdatachannel");
+    DOTD_LOG("%s", kWebRtcUnavailable);
     return false;
 #endif
 }

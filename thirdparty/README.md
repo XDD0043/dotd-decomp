@@ -3,7 +3,7 @@
 Third-party source built with the remake. Everything is compiled from source; no third-party binaries are
 used or run.
 
-**Nothing has to be fetched by hand.** When `SDL/` or `ffmpeg/` is missing, configuring (`cmake --preset ...`, or
+When `SDL/` or `ffmpeg/` is missing, configuring (`cmake --preset ...`, or
 `setup.cmd`) downloads the release *source* archive into `.fetched/` (git-ignored), checks its SHA-256 and builds from
 there (`../cmake/FetchDeps.cmake`):
 
@@ -14,6 +14,12 @@ there (`../cmake/FetchDeps.cmake`):
 
 `-DDOTD_FETCH_DEPS=OFF` turns the downloads off (offline: put the sources in place as below). A build without FFmpeg
 stops at configure time unless `-DDOTD_NO_VIDEO=ON` asks for one (no videos, no speech).
+
+**Room Code co-op on Windows.** Install Git for Windows, then click **Build** in the launcher. CMake clones the
+pinned libdatachannel and Mbed TLS sources into `.fetched/` when they are missing and applies the browser
+interoperability patch to the downloaded libdatachannel source. A successful configuration prints
+`dotd: WebRTC DataChannel enabled (libdatachannel + MbedTLS)`. Direct IP remains available without those sources.
+Use `-DDOTD_ENABLE_WEBRTC=OFF` to build without the native Room Code transport.
 
 | Folder | What | Licence | How it gets here |
 |---|---|---|---|

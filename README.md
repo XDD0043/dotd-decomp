@@ -20,6 +20,7 @@ Windows executable and as a WebAssembly + WebGL2 page.
      Studio Build Tools with winget when there is no C++ compiler, and CMake downloads the SDL and FFmpeg **source**
      archives itself, each checked by SHA-256). The game's log shows in the window; the button turns into **Stop**
      while the game runs. **Build** brings `dotd.exe` up to date after the source changes.
+     For **Room Code** co-op, install Git for Windows and click **Build** to include the WebRTC transport.
    - **Graphics** and **Game**: resolution, full screen (borderless or exclusive), MSAA with smooth leaves
      (alpha-to-coverage), FXAA, frame rate, vsync, the FPS counter, language and confirm button, saved to `dotd.ini`
      (next to `dotd.exe`) as soon as they change.
